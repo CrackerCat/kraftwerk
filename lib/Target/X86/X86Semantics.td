@@ -1,0 +1,686 @@
+//===- X86Semantics.td - x86-64 integer instruction semantics -------------===//
+//
+// References: Intel SDM vol. 2; the Sail x86 model (from ACL2 x86isa) for
+// corner cases. Every form here is differentially tested under Unicorn.
+//
+//===----------------------------------------------------------------------===//
+
+include "heber/Target/X86/SemanticsBase.td"
+
+//===--- Data movement ---------------------------------------------------===//
+
+def : Sem<["mov"], [(set (op 0), (op 1))]>;
+def : Sem<["movzx"], [(set (op 0), (zextto 0, (op 1)))]>;
+def : Sem<["movsx", "movsxd"], [(set (op 0), (sextto 0, (op 1)))]>;
+def : Sem<["lea"], [(set (op 0), (resize 0, (addr 1)))]>;
+def : Sem<["xchg"], [(bind $a, (op 0)), (bind $b, (op 1)),
+                     (set (op 0), $b), (set (op 1), $a)]>;
+def : Sem<["bswap"], [(set (op 0), (bswap (op 0)))]>;
+// Fences only order memory between threads and devices; ldmxcsr is dropped
+// because FP semantics assume the default MXCSR (stmxcsr stores it).
+def : Sem<["lfence", "sfence", "mfence", "ldmxcsr"], []>;
+def : Sem<["stmxcsr"], [(set (op 0), (cst 0x1F80, 32))]>;
+// Non-temporal stores are plain stores.
+def : Sem<["movntps", "movntpd", "movntdq", "movnti"], [(set (op 0), (op 1))]>;
+
+// Environment queries (mach.opaque).
+def : Sem<["cpuid"], [(bind $r, (cpuid (reg RAX, 32), (reg RCX, 32))),
+                      (set (reg RAX, 32), (slice $r, 0, 32)),
+                      (set (reg RBX, 32), (slice $r, 32, 32)),
+                      (set (reg RCX, 32), (slice $r, 64, 32)),
+                      (set (reg RDX, 32), (slice $r, 96, 32))]>;
+def : Sem<["xgetbv"], [(bind $r, (xgetbv (reg RCX, 32))),
+                       (set (reg RAX, 32), (slice $r, 0, 32)),
+                       (set (reg RDX, 32), (slice $r, 32, 32))]>;
+def : Sem<["rdtsc"], [(bind $r, (rdtsc)),
+                      (set (reg RAX, 32), (slice $r, 0, 32)),
+                      (set (reg RDX, 32), (slice $r, 32, 32))]>;
+
+def : Sem<["nop", "endbr64", "endbr32", "pause", "prefetcht0", "prefetcht1",
+           "prefetcht2", "prefetchnta", "prefetchw"], []>;
+
+// push imm: the immediate is sign-extended to the stack width.
+def : Sem<["push"], [(push (sextto 0, (op 0)))]> { let Operands = "i"; }
+def : Sem<["push"], [(push (op 0))]>;
+def : Sem<["pop"], [(bind $v, (pop 0)), (set (op 0), $v)]>;
+def : Sem<["leave"], [(set (gpr RSP), (gpr RBP)),
+                      (bind $v, (load 64, (gpr RBP))),
+                      (set (gpr RBP), $v),
+                      (set (gpr RSP), (add (gpr RBP), 8))]>;
+
+// Accumulator sign extensions.
+def : Sem<["cbw"],  [(set (reg RAX, 16), (sext 16, (reg RAX, 8)))]>;
+def : Sem<["cwde"], [(set (reg RAX, 32), (sext 32, (reg RAX, 16)))]>;
+def : Sem<["cdqe"], [(set (reg RAX, 64), (sext 64, (reg RAX, 32)))]>;
+def : Sem<["cwd"],  [(set (reg RDX, 16), (ashr (reg RAX, 16), 15))]>;
+def : Sem<["cdq"],  [(set (reg RDX, 32), (ashr (reg RAX, 32), 31))]>;
+def : Sem<["cqo"],  [(set (reg RDX, 64), (ashr (reg RAX, 64), 63))]>;
+
+//===--- Integer arithmetic ----------------------------------------------===//
+
+def : Sem<["add"], [(bind $a, (op 0)), (bind $b, (op 1)),
+                    (flags F_add, $a, $b), (set (op 0), (add $a, $b))]>;
+def : Sem<["sub"], [(bind $a, (op 0)), (bind $b, (op 1)),
+                    (flags F_sub, $a, $b), (set (op 0), (sub $a, $b))]>;
+def : Sem<["cmp"], [(flags F_sub, (op 0), (op 1))]>;
+def : Sem<["adc"], [(bind $a, (op 0)), (bind $b, (op 1)), (bind $c, (flag CF)),
+                    (flags F_adc, $a, $b, $c),
+                    (set (op 0), (add (add $a, $b), (zextto 0, $c)))]>;
+def : Sem<["sbb"], [(bind $a, (op 0)), (bind $b, (op 1)), (bind $c, (flag CF)),
+                    (flags F_sbb, $a, $b, $c),
+                    (set (op 0), (sub (sub $a, $b), (zextto 0, $c)))]>;
+def : Sem<["inc"], [(bind $a, (op 0)), (flags F_inc, $a),
+                    (set (op 0), (add $a, 1))]>;
+def : Sem<["dec"], [(bind $a, (op 0)), (flags F_dec, $a),
+                    (set (op 0), (sub $a, 1))]>;
+def : Sem<["neg"], [(bind $a, (op 0)), (flags F_neg, $a),
+                    (set (op 0), (neg $a))]>;
+
+// Multiplication. One-operand forms use the accumulator pair.
+def : Sem<["mul"], [(bind $a, (reg RAX, 8)), (bind $b, (op 0)),
+                    (flags F_umul, $a, $b),
+                    (set (reg RAX, 16), (mul (zext 16, $a), (zext 16, $b)))]> {
+  let Width = 8;
+}
+def : Sem<["mul"], [(bind $a, (acc RAX)), (bind $b, (op 0)),
+                    (flags F_umul, $a, $b),
+                    (set (acc RDX), (umulhi $a, $b)),
+                    (set (acc RAX), (mul $a, $b))]>;
+def : Sem<["imul"], [(bind $a, (reg RAX, 8)), (bind $b, (op 0)),
+                     (flags F_smul, $a, $b),
+                     (set (reg RAX, 16), (mul (sext 16, $a), (sext 16, $b)))]> {
+  let Operands = "?";
+  let Width = 8;
+}
+def : Sem<["imul"], [(bind $a, (acc RAX)), (bind $b, (op 0)),
+                     (flags F_smul, $a, $b),
+                     (set (acc RDX), (smulhi $a, $b)),
+                     (set (acc RAX), (mul $a, $b))]> { let Operands = "?"; }
+def : Sem<["imul"], [(bind $a, (op 0)), (bind $b, (op 1)),
+                     (flags F_smul, $a, $b), (set (op 0), (mul $a, $b))]> {
+  let Operands = "?,?";
+}
+def : Sem<["imul"], [(bind $a, (op 1)), (bind $b, (sextto 0, (op 2))),
+                     (flags F_smul, $a, $b), (set (op 0), (mul $a, $b))]> {
+  let Operands = "?,?,?";
+}
+
+// Division (flags undefined). A zero divisor is replaced by 1; hardware
+// would raise #DE.
+def DivFlagsUndef {
+  list<dag> Body = [(set (flag CF), (undef 1)), (set (flag PF), (undef 1)),
+                    (set (flag AF), (undef 1)), (set (flag ZF), (undef 1)),
+                    (set (flag SF), (undef 1)), (set (flag OF), (undef 1))];
+}
+def : Sem<["div"], !listconcat([(bind $n, (reg RAX, 16)),
+                                (bind $d, (zext 16, (op 0))),
+                                (set (reg RAX, 16),
+                                 (concat (trunc 8, (urem $n, $d)),
+                                         (trunc 8, (udiv $n, $d))))],
+                               DivFlagsUndef.Body)> { let Width = 8; }
+def : Sem<["div"], !listconcat([(bind $n, (concat (acc RDX), (acc RAX))),
+                                (bind $d, (widen (op 0))),
+                                (set (acc RAX), (resize 0, (udiv $n, $d))),
+                                (set (acc RDX), (resize 0, (urem $n, $d)))],
+                               DivFlagsUndef.Body)>;
+def : Sem<["idiv"], !listconcat([(bind $n, (reg RAX, 16)),
+                                 (bind $d, (sext 16, (op 0))),
+                                 (set (reg RAX, 16),
+                                  (concat (trunc 8, (srem $n, $d)),
+                                          (trunc 8, (sdiv $n, $d))))],
+                                DivFlagsUndef.Body)> { let Width = 8; }
+def : Sem<["idiv"], !listconcat([(bind $n, (concat (acc RDX), (acc RAX))),
+                                 (bind $d, (swiden (op 0))),
+                                 (set (acc RAX), (resize 0, (sdiv $n, $d))),
+                                 (set (acc RDX), (resize 0, (srem $n, $d)))],
+                                DivFlagsUndef.Body)>;
+
+//===--- Logic -----------------------------------------------------------===//
+
+def : Sem<["and"], [(bind $r, (and (op 0), (op 1))), (flags F_logic, $r),
+                    (set (op 0), $r)]>;
+def : Sem<["or"], [(bind $r, (or (op 0), (op 1))), (flags F_logic, $r),
+                   (set (op 0), $r)]>;
+def : Sem<["xor"], [(bind $r, (xor (op 0), (op 1))), (flags F_logic, $r),
+                    (set (op 0), $r)]>;
+def : Sem<["test"], [(flags F_logic, (and (op 0), (op 1)))]>;
+def : Sem<["not"], [(set (op 0), (not (op 0)))]>;
+
+//===--- Shifts and rotates ----------------------------------------------===//
+
+// One-operand forms (shift by 1) are decoded by Zydis with an implicit
+// immediate 1 as a visible operand, so all forms have two operands.
+def : Sem<["shl"], [(bind $a, (op 0)), (bind $c, (shcount (op 1))),
+                           (shiftflags F_shl, $a, $c),
+                           (set (op 0), (shl $a, $c))]>;
+def : Sem<["shr"], [(bind $a, (op 0)), (bind $c, (shcount (op 1))),
+                    (shiftflags F_shr, $a, $c),
+                    (set (op 0), (lshr $a, $c))]>;
+def : Sem<["sar"], [(bind $a, (op 0)), (bind $c, (shcount (op 1))),
+                    (shiftflags F_sar, $a, $c),
+                    (set (op 0), (ashr $a, $c))]>;
+def : Sem<["rol"], [(bind $a, (op 0)), (bind $c, (shcount (op 1))),
+                    (shiftflags F_rol, $a, $c),
+                    (set (op 0), (rol $a, $c))]>;
+def : Sem<["ror"], [(bind $a, (op 0)), (bind $c, (shcount (op 1))),
+                    (shiftflags F_ror, $a, $c),
+                    (set (op 0), (ror $a, $c))]>;
+
+// Rotates through CF over W+1 bits. Flags are kept for a zero masked count;
+// OF is defined only for a count of 1 (rcl: MSB(result) ^ CF', rcr:
+// MSB(dst) ^ CF).
+foreach w = [8, 16, 32, 64] in
+  foreach d = ["rcl", "rcr"] in
+    def : Sem<[d], [(bind $a, (op 0)), (bind $c, (shcount (op 1))),
+                       (bind $z, (eq $c, 0)),
+                       (bind $x, (concat (flag CF), $a)),
+                       (bind $n, (zext !add(w, 1), (urem $c, !add(w, 1)))),
+                       (bind $r, !if(!eq(d, "rcl"), (rol $x, $n), (ror $x, $n))),
+                       (bind $res, (trunc w, $r)),
+                       (bind $cf, (testbit $r, w)),
+                       (set (flag CF), $cf),
+                       (set (flag OF), (select $z, (flag OF),
+                          (select (eq $c, 1),
+                             !if(!eq(d, "rcl"), (xor (testbit $res, !add(w, -1)), $cf),
+                                       (xor (testbit $a, !add(w, -1)), (flag CF))),
+                             (undef 1)))),
+                       (set (op 0), $res)]> {
+      let Width = w;
+    }
+
+//===--- Bit tests (register and immediate bit offsets only) -------------===//
+
+def BtFlags {
+  list<dag> Body = [(set (flag OF), (undef 1)), (set (flag SF), (undef 1)),
+                    (set (flag AF), (undef 1)), (set (flag PF), (undef 1))];
+}
+def : Sem<["bt"], !listconcat([(set (flag CF), (testbit (op 0), (op 1)))],
+                              BtFlags.Body)> { let Operands = "r,?"; }
+def : Sem<["bt"], !listconcat([(set (flag CF), (testbit (op 0), (op 1)))],
+                              BtFlags.Body)> { let Operands = "m,i"; }
+foreach bop = [["bts", "or"], ["btr", "andn"], ["btc", "xor"]] in {
+  defvar m = !cond(!eq(bop[1], "or") :
+                                (or (op 0), (bitmask (op 0), (op 1))),
+                              !eq(bop[1], "xor") :
+                                (xor (op 0), (bitmask (op 0), (op 1))),
+                              true :
+                                (and (op 0), (not (bitmask (op 0), (op 1)))));
+  def : Sem<[bop[0]], !listconcat([(set (flag CF), (testbit (op 0), (op 1))),
+                                   (set (op 0), m)], BtFlags.Body)> {
+    let Operands = "r,?";
+  }
+  def : Sem<[bop[0]], !listconcat([(set (flag CF), (testbit (op 0), (op 1))),
+                                   (set (op 0), m)], BtFlags.Body)> {
+    let Operands = "m,i";
+  }
+}
+
+//===--- Bit scans and counts ---------------------------------------------===//
+
+// bsf/bsr leave the whole destination register unchanged for a zero source
+// (no 32-bit zero extension; AMD documents it, Intel leaves it undefined,
+// checked on hardware). Only ZF is defined.
+def BitScanFlags {
+  list<dag> Body = [(set (flag CF), (undef 1)), (set (flag OF), (undef 1)),
+                    (set (flag SF), (undef 1)), (set (flag AF), (undef 1)),
+                    (set (flag PF), (undef 1))];
+}
+def : Sem<["bsf"], !listconcat([(bind $s, (op 1)), (bind $z, (eq $s, 0)),
+                                (setif (op 0), (not $z), (cttz $s)),
+                                (set (flag ZF), $z)], BitScanFlags.Body)>;
+def : Sem<["bsr"], !listconcat([(bind $s, (op 1)), (bind $z, (eq $s, 0)),
+                                (setif (op 0), (not $z),
+                                  (sub (sub (wbits 0), 1), (ctlz $s))),
+                                (set (flag ZF), $z)], BitScanFlags.Body)>;
+def CountFlags {
+  list<dag> Body = [(set (flag OF), (undef 1)), (set (flag SF), (undef 1)),
+                    (set (flag AF), (undef 1)), (set (flag PF), (undef 1))];
+}
+def : Sem<["tzcnt"], !listconcat([(bind $s, (op 1)), (bind $r, (cttz $s)),
+                                  (set (op 0), $r),
+                                  (set (flag CF), (eq $s, 0)),
+                                  (set (flag ZF), (eq $r, 0))],
+                                 CountFlags.Body)>;
+def : Sem<["lzcnt"], !listconcat([(bind $s, (op 1)), (bind $r, (ctlz $s)),
+                                  (set (op 0), $r),
+                                  (set (flag CF), (eq $s, 0)),
+                                  (set (flag ZF), (eq $r, 0))],
+                                 CountFlags.Body)>;
+def : Sem<["popcnt"], [(bind $s, (op 1)), (set (op 0), (ctpop $s)),
+                       (set (flag ZF), (eq $s, 0)),
+                       (set (flag CF), (cst 0, 1)), (set (flag OF), (cst 0, 1)),
+                       (set (flag SF), (cst 0, 1)), (set (flag AF), (cst 0, 1)),
+                       (set (flag PF), (cst 0, 1))]>;
+
+//===--- Double-precision shifts -------------------------------------------===//
+
+// CF and (for count 1) OF match a plain shift of the destination for shld;
+// SF/ZF/PF come from the result. All flags are kept for a zero count. For
+// 16-bit operands, counts above 16 leave the result undefined.
+foreach d = [["shld", "shl"], ["shrd", "shr"]] in {
+  defvar isL = !eq(d[0], "shld");
+  defvar res = !if(isL,
+      (or (shl $a, $c), (lshr $b, (sub (wbits 0), $c))),
+      (or (lshr $a, $c), (shl $b, (sub (wbits 0), $c))));
+  defvar body = [(bind $a, (op 0)), (bind $b, (op 1)),
+                 (bind $c, (shcount (op 2))), (bind $z, (eq $c, 0)),
+                 (bind $r, res),
+                 (shiftflags !if(isL, F_shl, F_shr), $a, $c),
+                 (set (flag ZF), (select $z, (flag ZF), (flagof ZF, F_logic, $r))),
+                 (set (flag SF), (select $z, (flag SF), (flagof SF, F_logic, $r))),
+                 (set (flag PF), (select $z, (flag PF), (flagof PF, F_logic, $r)))];
+  // shrd: OF (count 1) is a sign change of the destination.
+  defvar ofFix = !if(isL, []<dag>,
+      [(set (flag OF), (select $z, (flag OF),
+          (select (eq $c, 1), (xor (flagof SF, F_logic, $r),
+                                   (flagof SF, F_logic, $a)),
+                  (undef 1))))]);
+  def : Sem<[d[0]], !listconcat(body, ofFix,
+      [(set (op 0), (select (ugt $c, 16), (undef 16), $r))])> {
+    let Width = 16;
+  }
+  def : Sem<[d[0]], !listconcat(body, ofFix, [(set (op 0), $r)])>;
+}
+
+//===--- Atomics (single-threaded semantics; lock is ignored) --------------===//
+
+def : Sem<["xadd"], [(bind $a, (op 0)), (bind $b, (op 1)),
+                     (flags F_add, $a, $b),
+                     (set (op 1), $a), (set (op 0), (add $a, $b))]>;
+// The memory form always writes the destination; the register form writes
+// it only on success, and rAX only on failure (so a 32-bit form leaves the
+// upper half of the unwritten register alone; checked on hardware).
+def : Sem<["cmpxchg"], [(bind $d, (op 0)), (bind $a, (acc RAX)),
+                        (bind $e, (eq $a, $d)), (flags F_sub, $a, $d),
+                        (set (op 0), (select $e, (op 1), $d)),
+                        (setif (acc RAX), (not $e), $d)]> {
+  let Operands = "m,r";
+}
+def : Sem<["cmpxchg"], [(bind $d, (op 0)), (bind $a, (acc RAX)),
+                        (bind $e, (eq $a, $d)), (flags F_sub, $a, $d),
+                        (setif (op 0), $e, (op 1)),
+                        (setif (acc RAX), (not $e), $d)]> {
+  let Operands = "r,r";
+}
+
+//===--- Segment bases -----------------------------------------------------===//
+
+def : Sem<["rdfsbase"], [(set (op 0), (resize 0, (seg 0)))]>;
+def : Sem<["rdgsbase"], [(set (op 0), (resize 0, (seg 1)))]>;
+def : Sem<["wrfsbase"], [(set (seg 0), (zext 64, (op 0)))]>;
+def : Sem<["wrgsbase"], [(set (seg 1), (zext 64, (op 0)))]>;
+
+//===--- Conditional moves, sets and branches ----------------------------===//
+
+foreach c = [CC_O, CC_NO, CC_B, CC_NB, CC_Z, CC_NZ, CC_BE, CC_NBE, CC_S,
+             CC_NS, CC_P, CC_NP, CC_L, CC_NL, CC_LE, CC_NLE] in {
+  // A 32-bit cmov always writes (zero-extends) its destination.
+  def : Sem<["cmov" # c.Name],
+            [(set (op 0), (select (cond c), (op 1), (op 0)))]>;
+  def : Sem<["set" # c.Name], [(set (op 0), (zext 8, (cond c)))]>;
+  def : Sem<["j" # c.Name], [(branch (cond c), (op 0))]>;
+}
+
+def : Sem<["jmp"], [(jump (op 0))]>;
+def : Sem<["call"], [(call (op 0))]>;
+def : Sem<["ret"], [(ret (op 0))]> { let Operands = "i"; }
+def : Sem<["ret"], [(ret)]>;
+def : Sem<["ud2", "int3", "hlt"], [(trap)]>;
+// Only `int 0x29` (__fastfail) gets here; the lifter rejects other vectors.
+def : Sem<["int"], [(trap)]>;
+
+//===--- Flag manipulation -----------------------------------------------===//
+
+def : Sem<["clc"], [(set (flag CF), (cst 0, 1))]>;
+def : Sem<["stc"], [(set (flag CF), (cst 1, 1))]>;
+def : Sem<["cmc"], [(set (flag CF), (xor (flag CF), 1))]>;
+
+//===--- SSE integer moves and logic (128-bit) ---------------------------===//
+
+def : Sem<["movaps", "movups", "movdqa", "movdqu", "movapd", "movupd",
+           "lddqu"], [(set (op 0), (op 1))]>;
+def : Sem<["movd"], [(set (op 0), (zext 128, (trunc 32, (op 1))))]> {
+  let Operands = "x,?";
+}
+def : Sem<["movq"], [(set (op 0), (zext 128, (trunc 64, (op 1))))]> {
+  let Operands = "x,?";
+}
+def : Sem<["movd", "movq"], [(set (op 0), (resize 0, (op 1)))]> {
+  let Operands = "?,x";
+}
+def : Sem<["pxor", "xorps", "xorpd"], [(set (op 0), (xor (op 0), (op 1)))]>;
+def : Sem<["por", "orps", "orpd"], [(set (op 0), (or (op 0), (op 1)))]>;
+def : Sem<["pand", "andps", "andpd"], [(set (op 0), (and (op 0), (op 1)))]>;
+def : Sem<["pandn", "andnps", "andnpd"],
+          [(set (op 0), (and (not (op 0)), (op 1)))]>;
+
+//===--- SSE integer arithmetic (lane-wise) -------------------------------===//
+//
+// Lanes are expanded with slice/insert here; the mba.lanes representation
+// (milestone 3) will take over.
+
+class Lane<string s, int w> { string Suffix = s; int Width = w; }
+defvar B = Lane<"b", 8>;
+defvar W = Lane<"w", 16>;
+defvar D = Lane<"d", 32>;
+defvar Q = Lane<"q", 64>;
+
+foreach l = [B, W, D, Q] in {
+  def : Sem<["padd" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+                                 (add $x, $y)))]>;
+  def : Sem<["psub" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+                                 (sub $x, $y)))]>;
+  def : Sem<["pcmpeq" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+                                 (sext l.Width, (eq $x, $y))))]>;
+  def : Sem<["pcmpgt" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+                                 (sext l.Width, (sgt $x, $y))))]>;
+}
+// Saturating add/sub: compute at twice the lane width, then saturate.
+foreach l = [B, W] in {
+  defvar w2 = !mul(l.Width, 2);
+  def : Sem<["paddus" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+               (usat l.Width, (add (zext w2, $x), (zext w2, $y)))))]>;
+  def : Sem<["psubus" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+               (usat l.Width, (sub (zext w2, $x), (zext w2, $y)))))]>;
+  def : Sem<["padds" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+               (ssat l.Width, (add (sext w2, $x), (sext w2, $y)))))]>;
+  def : Sem<["psubs" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+               (ssat l.Width, (sub (sext w2, $x), (sext w2, $y)))))]>;
+  def : Sem<["pavg" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+               (trunc l.Width,
+                 (lshr (add (add (zext w2, $x), (zext w2, $y)), 1), 1))))]>;
+}
+foreach l = [B, W, D] in {
+  def : Sem<["pmaxu" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+                                 (umax $x, $y)))]>;
+  def : Sem<["pminu" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+                                 (umin $x, $y)))]>;
+  def : Sem<["pmaxs" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+                                 (smax $x, $y)))]>;
+  def : Sem<["pmins" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, $y, (op 0), (op 1),
+                                 (smin $x, $y)))]>;
+}
+def : Sem<["pmullw"], [(set (op 0), (lanes 16, $x, $y, (op 0), (op 1),
+                                           (mul $x, $y)))]>;
+def : Sem<["pmulld"], [(set (op 0), (lanes 32, $x, $y, (op 0), (op 1),
+                                           (mul $x, $y)))]>;
+def : Sem<["pmulhw"], [(set (op 0), (lanes 16, $x, $y, (op 0), (op 1),
+                                           (smulhi $x, $y)))]>;
+def : Sem<["pmulhuw"], [(set (op 0), (lanes 16, $x, $y, (op 0), (op 1),
+                                            (umulhi $x, $y)))]>;
+def : Sem<["pmuludq"],
+          [(set (op 0), (lanes 64, $x, $y, (op 0), (op 1),
+                               (mul (zext 64, (trunc 32, $x)),
+                                    (zext 64, (trunc 32, $y)))))]>;
+def : Sem<["pmaddwd"],
+          [(set (op 0), (lanes 32, $x, $y, (op 0), (op 1),
+                               (add (mul (sext 32, (slice $x, 0, 16)),
+                                         (sext 32, (slice $y, 0, 16))),
+                                    (mul (sext 32, (slice $x, 16, 16)),
+                                         (sext 32, (slice $y, 16, 16))))))]>;
+// Sum of absolute byte differences per quadword.
+def : Sem<["psadbw"],
+          [(set (op 0), (lanes 64, $q, $r, (op 0), (op 1),
+             (zext 64, (hadd 16, (lanes 8, $x, $y, $q, $r,
+                                   (zext 16, (sub (umax $x, $y),
+                                                  (umin $x, $y))))))))]>;
+
+// Shifts. The count is an imm8 or the low quadword of an xmm/m128 operand;
+// counts >= the lane width give 0 (sign fill for psra).
+foreach l = [W, D, Q] in {
+  def : Sem<["psll" # l.Suffix],
+            [(bind $c, (trunc 64, (op 1))),
+             (set (op 0), (lanes l.Width, $x, (op 0), (shl $x, $c)))]>;
+  def : Sem<["psrl" # l.Suffix],
+            [(bind $c, (trunc 64, (op 1))),
+             (set (op 0), (lanes l.Width, $x, (op 0), (lshr $x, $c)))]>;
+}
+foreach l = [W, D] in
+  def : Sem<["psra" # l.Suffix],
+            [(bind $c, (trunc 64, (op 1))),
+             (set (op 0), (lanes l.Width, $x, (op 0), (ashr $x, $c)))]>;
+def : Sem<["pslldq"], [(set (op 0), (shl (op 0), (mul (zext 128, (op 1)), 8)))]>;
+def : Sem<["psrldq"], [(set (op 0), (lshr (op 0), (mul (zext 128, (op 1)), 8)))]>;
+
+//===--- SSE shuffles, packs and masks -------------------------------------===//
+
+// Interleave the low (punpckl) or high (punpckh) halves.
+foreach l = [B, W, D, Q] in {
+  defvar sfx = !if(!eq(l.Width, 64), "qdq", l.Suffix # !cond(
+                   !eq(l.Width, 8) : "w", !eq(l.Width, 16) : "d", true : "q"));
+  defvar lo = !cond(!eq(l.Width, 32) : ["punpckl" # sfx, "unpcklps"],
+                    !eq(l.Width, 64) : ["punpckl" # sfx, "unpcklpd"],
+                    true : ["punpckl" # sfx]);
+  defvar hi = !cond(!eq(l.Width, 32) : ["punpckh" # sfx, "unpckhps"],
+                    !eq(l.Width, 64) : ["punpckh" # sfx, "unpckhpd"],
+                    true : ["punpckh" # sfx]);
+  def : Sem<lo, [(set (op 0), (lanes l.Width, $x, $y,
+                                     (slice (op 0), 0, 64),
+                                     (slice (op 1), 0, 64),
+                                     (concat $y, $x)))]>;
+  def : Sem<hi, [(set (op 0), (lanes l.Width, $x, $y,
+                                     (slice (op 0), 64, 64),
+                                     (slice (op 1), 64, 64),
+                                     (concat $y, $x)))]>;
+}
+def : Sem<["packsswb"], [(set (op 0), (concat
+                            (lanes 16, $x, (op 1), (ssat 8, $x)),
+                            (lanes 16, $x, (op 0), (ssat 8, $x))))]>;
+def : Sem<["packssdw"], [(set (op 0), (concat
+                            (lanes 32, $x, (op 1), (ssat 16, $x)),
+                            (lanes 32, $x, (op 0), (ssat 16, $x))))]>;
+def : Sem<["packuswb"], [(set (op 0), (concat
+                            (lanes 16, $x, (op 1), (usat 8, $x)),
+                            (lanes 16, $x, (op 0), (usat 8, $x))))]>;
+def : Sem<["packusdw"], [(set (op 0), (concat
+                            (lanes 32, $x, (op 1), (usat 16, $x)),
+                            (lanes 32, $x, (op 0), (usat 16, $x))))]>;
+
+def : Sem<["pshufd"], [(set (op 0), (shuffle 32, (op 1), (op 2)))]>;
+def : Sem<["pshuflw"], [(set (op 0), (concat (slice (op 1), 64, 64),
+                          (shuffle 16, (slice (op 1), 0, 64), (op 2))))]>;
+def : Sem<["pshufhw"], [(set (op 0), (concat
+                          (shuffle 16, (slice (op 1), 64, 64), (op 2)),
+                          (slice (op 1), 0, 64)))]>;
+// Low half from the destination, high half from the source.
+def : Sem<["shufps"], [(set (op 0), (concat
+                         (slice (shuffle 32, (op 1), (op 2)), 64, 64),
+                         (slice (shuffle 32, (op 0), (op 2)), 0, 64)))]>;
+def : Sem<["shufpd"], [(set (op 0), (concat
+                         (slice (shuffle 64, (op 1), (op 2)), 64, 64),
+                         (slice (shuffle 64, (op 0), (op 2)), 0, 64)))]>;
+def : Sem<["pextrw"], [(set (op 0), (zextto 0,
+                         (trunc 16, (shuffle 16, (op 1), (op 2)))))]> {
+  let Operands = "r,x,i";
+}
+def : Sem<["pinsrw"], [(set (op 0), (insertlane 16, (op 0), (op 1), (op 2)))]>;
+def : Sem<["pmovmskb"], [(set (op 0), (zextto 0,
+                           (lanes 8, $x, (op 1), (testbit $x, 7))))]>;
+def : Sem<["movmskps"], [(set (op 0), (zextto 0,
+                           (lanes 32, $x, (op 1), (testbit $x, 31))))]>;
+def : Sem<["movmskpd"], [(set (op 0), (zextto 0,
+                           (lanes 64, $x, (op 1), (testbit $x, 63))))]>;
+
+//===--- SSSE3 / SSE4.1 -----------------------------------------------------===//
+
+// pshufb: byte i = 0 if bit 7 of the selector is set, else src[sel & 15].
+def : Sem<["pshufb"], [(set (op 0), (lanes 8, $y, (op 1),
+                         (select (testbit $y, 7), (cst 0, 8),
+                           (trunc 8, (lshr (op 0),
+                             (shl (zext 128, (and $y, 15)), 3))))))]>;
+def : Sem<["palignr"], [(set (op 0), (trunc 128,
+                          (lshr (concat (op 0), (op 1)),
+                                (mul (zext 256, (op 2)), 8))))]>;
+foreach l = [B, W, D] in
+  def : Sem<["pabs" # l.Suffix],
+            [(set (op 0), (lanes l.Width, $x, (op 1),
+                                 (select (slt $x, 0), (neg $x), $x)))]>;
+def : Sem<["pblendw"], [(set (op 0), (blend 16, (op 0), (op 1), (op 2)))]>;
+def : Sem<["blendps"], [(set (op 0), (blend 32, (op 0), (op 1), (op 2)))]>;
+def : Sem<["blendpd"], [(set (op 0), (blend 64, (op 0), (op 1), (op 2)))]>;
+foreach l = [B, D, Q] in {
+  def : Sem<["pinsr" # l.Suffix],
+            [(set (op 0), (insertlane l.Width, (op 0), (op 1), (op 2)))]>;
+  def : Sem<["pextr" # l.Suffix],
+            [(set (op 0), (zextto 0, (trunc l.Width,
+                             (shuffle l.Width, (op 1), (op 2)))))]>;
+}
+// pextrw with a memory destination (SSE4.1 encoding).
+def : Sem<["pextrw"], [(set (op 0), (trunc 16, (shuffle 16, (op 1), (op 2))))]> {
+  let Operands = "m,x,i";
+}
+// pmovzx/pmovsx: widen the low lanes of the source.
+class Widen<string s, int from, int to> {
+  string Suffix = s; int From = from; int To = to;
+}
+foreach v = [Widen<"bw", 8, 16>, Widen<"bd", 8, 32>, Widen<"bq", 8, 64>,
+             Widen<"wd", 16, 32>, Widen<"wq", 16, 64>, Widen<"dq", 32, 64>] in {
+  defvar srcBits = !div(!mul(128, v.From), v.To);
+  def : Sem<["pmovzx" # v.Suffix],
+            [(set (op 0), (lanes v.From, $x, (slice (op 1), 0, srcBits),
+                                 (zext v.To, $x)))]>;
+  def : Sem<["pmovsx" # v.Suffix],
+            [(set (op 0), (lanes v.From, $x, (slice (op 1), 0, srcBits),
+                                 (sext v.To, $x)))]>;
+}
+def : Sem<["ptest"], [(set (flag ZF), (eq (and (op 0), (op 1)), 0)),
+                      (set (flag CF), (eq (and (not (op 0)), (op 1)), 0)),
+                      (set (flag OF), (cst 0, 1)), (set (flag SF), (cst 0, 1)),
+                      (set (flag AF), (cst 0, 1)), (set (flag PF), (cst 0, 1))]>;
+
+//===--- SSE partial-register moves ----------------------------------------===//
+
+// Register-to-register scalar moves merge; loads zero the rest.
+def : Sem<["movss"], [(set (op 0), (trunc 32, (op 1)))]> { let Operands = "x,x"; }
+def : Sem<["movss"], [(set (op 0), (zext 128, (op 1)))]> { let Operands = "x,m"; }
+def : Sem<["movss"], [(set (op 0), (trunc 32, (op 1)))]> { let Operands = "m,x"; }
+def : Sem<["movsd"], [(set (op 0), (trunc 64, (op 1)))]> { let Operands = "x,x"; }
+def : Sem<["movsd"], [(set (op 0), (zext 128, (op 1)))]> { let Operands = "x,m"; }
+def : Sem<["movsd"], [(set (op 0), (trunc 64, (op 1)))]> { let Operands = "m,x"; }
+def : Sem<["movlps", "movlpd"], [(set (op 0), (trunc 64, (op 1)))]>;
+def : Sem<["movhps", "movhpd"],
+          [(set (op 0), (concat (op 1), (slice (op 0), 0, 64)))]> {
+  let Operands = "x,m";
+}
+def : Sem<["movhps", "movhpd"], [(set (op 0), (slice (op 1), 64, 64))]> {
+  let Operands = "m,x";
+}
+def : Sem<["movlhps"], [(set (op 0), (concat (slice (op 1), 0, 64),
+                                             (slice (op 0), 0, 64)))]>;
+def : Sem<["movhlps"], [(set (op 0), (slice (op 1), 64, 64))]>;
+
+//===--- SSE floating point -------------------------------------------------===//
+//
+// Default MXCSR (round to nearest, exceptions masked, no DAZ/FTZ); MXCSR
+// status bits are not modelled. NaN payloads follow LLVM, not x86, for
+// arithmetic results.
+
+class FP<string s, int w> { string Suffix = s; int Width = w; }
+foreach f = [FP<"s", 32>, FP<"d", 64>] in {
+  foreach o = [["add", "fadd"], ["sub", "fsub"], ["mul", "fmul"],
+               ["div", "fdiv"], ["min", "fmin"], ["max", "fmax"]] in {
+    defvar fop = !cast<SemOp>(o[1]);
+    def : Sem<[o[0] # "s" # f.Suffix],
+              [(set (op 0), (fop (trunc f.Width, (op 0)),
+                                 (trunc f.Width, (op 1))))]>;
+    def : Sem<[o[0] # "p" # f.Suffix],
+              [(set (op 0), (lanes f.Width, $x, $y, (op 0), (op 1),
+                                   (fop $x, $y)))]>;
+  }
+  def : Sem<["sqrts" # f.Suffix],
+            [(set (op 0), (fsqrt (trunc f.Width, (op 1))))]>;
+  def : Sem<["sqrtp" # f.Suffix],
+            [(set (op 0), (lanes f.Width, $x, (op 1), (fsqrt $x)))]>;
+  def : Sem<["ucomis" # f.Suffix, "comis" # f.Suffix],
+            [(fcmpflags (trunc f.Width, (op 0)), (trunc f.Width, (op 1)))]>;
+  def : Sem<["cvtsi2s" # f.Suffix], [(set (op 0), (sitofp f.Width, (op 1)))]>;
+  foreach w = [32, 64] in {
+    def : Sem<["cvtts" # f.Suffix # "2si"],
+              [(set (op 0), (fptosi w, (trunc f.Width, (op 1))))]> {
+      let Width = w;
+    }
+    // MXCSR default rounding: to nearest, ties to even.
+    def : Sem<["cvts" # f.Suffix # "2si"],
+              [(set (op 0), (fptosi w, (fround (trunc f.Width, (op 1)))))]> {
+      let Width = w;
+    }
+  }
+}
+// cmpss etc.: predicate in imm[2:0]. cmpsd shares its mnemonic with the
+// string instruction, hence the operand pattern.
+foreach f = [FP<"s", 32>, FP<"d", 64>] in {
+  def : Sem<["cmps" # f.Suffix],
+            [(set (op 0), (fcmpmask (op 2), (trunc f.Width, (op 0)),
+                                    (trunc f.Width, (op 1))))]> {
+    let Operands = "x,?,i";
+  }
+  def : Sem<["cmpp" # f.Suffix],
+            [(set (op 0), (lanes f.Width, $x, $y, (op 0), (op 1),
+                                 (fcmpmask (op 2), $x, $y)))]>;
+}
+def : Sem<["cvtps2dq"], [(set (op 0), (lanes 32, $x, (op 1),
+                                             (fptosi 32, (fround $x))))]>;
+def : Sem<["cvtpd2dq"], [(set (op 0), (zext 128, (lanes 64, $x, (op 1),
+                                             (fptosi 32, (fround $x)))))]>;
+// SSE3 duplicating moves.
+def : Sem<["movddup"], [(bind $l, (slice (op 1), 0, 64)),
+                        (set (op 0), (concat $l, $l))]>;
+def : Sem<["movsldup"], [(set (op 0), (shuffle 32, (op 1), (cst 0xA0, 8)))]>;
+def : Sem<["movshdup"], [(set (op 0), (shuffle 32, (op 1), (cst 0xF5, 8)))]>;
+def : Sem<["cvtss2sd"], [(set (op 0), (fpconv 64, (trunc 32, (op 1))))]>;
+def : Sem<["cvtsd2ss"], [(set (op 0), (fpconv 32, (trunc 64, (op 1))))]>;
+def : Sem<["cvtdq2pd"], [(set (op 0), (lanes 32, $x, (slice (op 1), 0, 64),
+                                             (sitofp 64, $x)))]>;
+def : Sem<["cvtdq2ps"], [(set (op 0), (lanes 32, $x, (op 1),
+                                             (sitofp 32, $x)))]>;
+def : Sem<["cvttps2dq"], [(set (op 0), (lanes 32, $x, (op 1),
+                                              (fptosi 32, $x)))]>;
+def : Sem<["cvtps2pd"], [(set (op 0), (lanes 32, $x, (slice (op 1), 0, 64),
+                                             (fpconv 64, $x)))]>;
+def : Sem<["cvtpd2ps"], [(set (op 0), (zext 128, (lanes 64, $x, (op 1),
+                                                         (fpconv 32, $x))))]>;
+def : Sem<["cvttpd2dq"], [(set (op 0), (zext 128, (lanes 64, $x, (op 1),
+                                                          (fptosi 32, $x))))]>;
+
+//===--- String instructions (one iteration) --------------------------------===//
+//
+// The lifter wraps rep/repe/repne forms in a loop over rcx. DF is assumed
+// clear (the ABI state at calls): cld is a no-op and std has no semantics.
+// These come last: movsd/cmpsd share mnemonics with SSE forms, which have
+// operand patterns; the string forms have no visible operands.
+
+def : Sem<["cld"], []>;
+foreach s = [B, W, D, Q] in {
+  defvar n = !div(s.Width, 8);
+  def : Sem<["movs" # s.Suffix],
+            [(bind $v, (load s.Width, (gpr RSI))), (store (gpr RDI), $v),
+             (set (gpr RSI), (add (gpr RSI), n)),
+             (set (gpr RDI), (add (gpr RDI), n))]>;
+  def : Sem<["stos" # s.Suffix],
+            [(store (gpr RDI), (reg RAX, s.Width)),
+             (set (gpr RDI), (add (gpr RDI), n))]>;
+  def : Sem<["lods" # s.Suffix],
+            [(set (reg RAX, s.Width), (load s.Width, (gpr RSI))),
+             (set (gpr RSI), (add (gpr RSI), n))]>;
+  def : Sem<["cmps" # s.Suffix],
+            [(flags F_sub, (load s.Width, (gpr RSI)),
+                           (load s.Width, (gpr RDI))),
+             (set (gpr RSI), (add (gpr RSI), n)),
+             (set (gpr RDI), (add (gpr RDI), n))]>;
+  def : Sem<["scas" # s.Suffix],
+            [(flags F_sub, (reg RAX, s.Width), (load s.Width, (gpr RDI))),
+             (set (gpr RDI), (add (gpr RDI), n))]>;
+}

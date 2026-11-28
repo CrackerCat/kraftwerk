@@ -1,0 +1,25 @@
+# cpuid, xgetbv and rdtsc read the environment through mach.opaque, which
+# lowers to calls of __heber_<kind> that the embedder provides.
+# RUN: heber-lift -O --hex="0f a2 0f 01 d0 0f 31 c3" | FileCheck %s --check-prefix=MACH
+# MACH: mach.opaque "cpuid"(%{{.*}}, %{{.*}}) : (i32, i32) -> i128
+# MACH: mach.opaque "xgetbv"(%{{.*}}) : (i32) -> i64
+# MACH: mach.opaque "rdtsc"() : () -> i64
+
+# RUN: heber-lift --hex="0f a2 0f 01 d0 0f 31 c3" --emit=llvm | FileCheck %s --check-prefix=LLVM
+# LLVM-DAG: declare i128 @__heber_cpuid(i32, i32)
+# LLVM-DAG: declare i64 @__heber_xgetbv(i32)
+# LLVM-DAG: declare i64 @__heber_rdtsc()
+
+# An unused rdtsc is kept (the op is not pure).
+# RUN: heber-lift -O --hex="0f 31 31 c0 31 d2 c3" | FileCheck %s --check-prefix=KEEP
+# KEEP: mach.opaque "rdtsc"
+
+# int 0x29 (__fastfail) ends the function; the bytes after it are not code.
+# RUN: heber-lift --hex="cd 29 ff ff" | FileCheck %s --check-prefix=FAIL
+# FAIL: mach.trap
+# FAIL-NOT: error
+
+# stmxcsr stores the default MXCSR; ldmxcsr is dropped.
+# RUN: heber-lift -O --hex="0f ae 5c 24 08 0f ae 54 24 08 c3" | FileCheck %s --check-prefix=MXCSR
+# MXCSR: %[[C:.*]] = arith.constant 8064 : i32
+# MXCSR: mach.store %[[C]], %{{.*}}[%{{.*}}] : i32

@@ -1,0 +1,36 @@
+# --resolve: jump tables, constant computed jumps and constant branches are
+# resolved by iterating lift and simplify (lib/Target/X86/Resolve.cpp).
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/switch.c -o %t
+
+# Without resolution the jump table is an unresolved jump.
+# RUN: heber-lift %t --func=interp -O | FileCheck %s --check-prefix=PLAIN
+# PLAIN: mach.jump_indirect
+# PLAIN-NOT: cf.switch
+
+# With it, a switch over the table's targets; the default edge stays
+# unresolved, so an incomplete table is never wrong.
+# RUN: heber-lift %t --func=interp --resolve --resolve-stats -O 2>%t.stats | FileCheck %s --check-prefix=TABLE
+# RUN: FileCheck %s --check-prefix=TSTATS < %t.stats
+# TABLE: cf.switch
+# TABLE-NEXT: default: ^bb{{[0-9]+}}
+# TABLE-COUNT-8: : ^bb{{[0-9]+}}(
+# TABLE: mach.jump_indirect
+# TSTATS: interp: 2 iterations, 1 jump tables, 0 constant targets
+
+# opaque: lea/xor/xor/jmp rax folds to a constant target, and push 7; pop
+# rcx; cmp ecx, 7; je skips junk bytes that are never decoded. After stack
+# promotion nothing but the computation is left.
+# RUN: heber-lift %t --func=opaque --resolve --resolve-stats --promote-stack=none 2>%t.ostats | FileCheck %s --check-prefix=OPAQUE
+# RUN: FileCheck %s --check-prefix=OSTATS < %t.ostats
+# OPAQUE-NOT: mach.jump_indirect
+# OPAQUE-NOT: mach.trap
+# OPAQUE-NOT: cf.cond_br
+# OPAQUE: return
+# OSTATS: opaque: 3 iterations, 0 jump tables, 1 constant targets, 1 constant branches
+
+# The resolved functions match Unicorn; the unresolved default and the
+# junk stub are never reached.
+# RUN: heber-difftest %t --resolve --trials=100 --func=interp:ptr,any \
+# RUN:   --func=opaque --func=dense | FileCheck %s --check-prefix=DIFF
+# DIFF-NOT: FAIL
+# DIFF-COUNT-3: PASS

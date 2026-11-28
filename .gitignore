@@ -1,0 +1,7 @@
+build*/
+.cache/
+compile_commands.json
+*.ll
+*.mlir.tmp
+# private VM samples never go in this repo
+corpus-private/

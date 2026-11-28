@@ -1,0 +1,43 @@
+# Stack protector (fs-relative canary, noreturn __stack_chk_fail), floating
+# point, bit scans, atomics, vectorized SSE and string instructions:
+# lifted + JIT vs. Unicorn.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fstack-protector-all %S/../Inputs/more.c -o %t
+# RUN: heber-difftest %t --trials=50 \
+# RUN:   --func=guarded:ptr,any --func=dot:ptr,ptr,small,nan64 \
+# RUN:   --func=scale_sum:ptr,small,nan32 --func=to_int --func=to_long \
+# RUN:   --func=from_long --func=narrow --func=fless --func=fmin2 \
+# RUN:   --func=clz32 --func=ctz64 --func=log2_floor --func=fetch_add:ptr \
+# RUN:   --func=cas:ptr --func=sum_bytes:ptr,small \
+# RUN:   --func=copy_bytes:ptr,ptr,small --func=find_byte:ptr,any,small \
+# RUN:   | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-17: PASS
+
+# Every function symbol lifts without gaps.
+# RUN: heber-lift --survey %t | FileCheck %s --check-prefix=SURVEY
+# SURVEY: functions: 18 (0 found through calls), lifted without gaps: 18
+
+# The same functions after stack promotion (SysV), compared on everything
+# but the dead stack below the final rsp.
+# RUN: heber-difftest %t --trials=50 --promote-stack=sysv \
+# RUN:   --func=guarded:ptr,any --func=dot:ptr,ptr,small,nan64 \
+# RUN:   --func=scale_sum:ptr,small,nan32 --func=to_int --func=to_long \
+# RUN:   --func=from_long --func=narrow --func=fless --func=fmin2 \
+# RUN:   --func=clz32 --func=ctz64 --func=log2_floor --func=fetch_add:ptr \
+# RUN:   --func=cas:ptr --func=sum_bytes:ptr,small \
+# RUN:   --func=copy_bytes:ptr,ptr,small --func=find_byte:ptr,any,small \
+# RUN:   | FileCheck %s
+
+# Promotion makes the stack protector check provable: the canary slot is
+# private, both canary loads read the same memory, and the failure call
+# disappears. Only the canary load is left.
+# RUN: heber-lift %t --func=clz32 --promote-stack=sysv | FileCheck %s --check-prefix=CANARY
+# CANARY:     mach.load %arg40
+# CANARY-NOT: mach.store
+# CANARY-NOT: mach.call
+# CANARY-NOT: mach.load
+# CANARY:     return
+
+# Survey statistics: the pass applies without producing invalid IR.
+# RUN: heber-lift --survey --survey-promote=sysv %t | FileCheck %s --check-prefix=PSURVEY
+# PSURVEY: abi (sysv): all ops {{[0-9]+}} -> {{[0-9]+}}, {{[0-9]+}} functions changed, memory ops {{[0-9]+}} -> {{[0-9]+}}, failures 0

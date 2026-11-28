@@ -1,0 +1,353 @@
+//===- SimplifyMBA.cpp - MBA slices through SiMBA -------------------------===//
+//
+// mba-simplify cuts maximal expression trees out of scalar integer arith
+// code (add, sub, mul, and, or, xor, shifts by constants) and hands those
+// that mix arithmetic and bitwise operations to SiMBA. A result replaces the
+// tree when it is smaller and exact: by construction (linear MBA, the
+// truth-table method) or proven equivalent by Z3. Leaves are the values the
+// tree does not compute itself (they become SiMBA variables) and constants.
+//
+//===----------------------------------------------------------------------===//
+
+#include "heber/MBA/MBA.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+
+#include "simba/Core.h"
+
+using namespace mlir;
+using namespace heber;
+using namespace heber::mba;
+
+namespace {
+
+bool isTreeOp(Operation *op) {
+  if (!op || op->getNumResults() != 1)
+    return false;
+  auto t = dyn_cast<IntegerType>(op->getResult(0).getType());
+  if (!t || t.getWidth() > 64 || t.getWidth() < 2)
+    return false;
+  if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
+          arith::OrIOp, arith::XOrIOp>(op))
+    return true;
+  // Shifts only by an in-range constant (LLVM shifts by >= width are
+  // poison, SiMBA's are not).
+  if (isa<arith::ShLIOp, arith::ShRUIOp>(op)) {
+    APInt c;
+    return matchPattern(op->getOperand(1), m_ConstantInt(&c)) &&
+           c.ult(t.getWidth());
+  }
+  return false;
+}
+
+class Converter {
+public:
+  Converter(unsigned width, unsigned maxNodes)
+      : b(width), maxNodes(maxNodes) {}
+
+  /// The expression computed by `v`, or a null Expr if it is too large.
+  /// Arithmetic under a bitwise operator is a leaf (abstraction): each
+  /// slice is then a linear MBA over its leaves, and inner slices have
+  /// already been simplified when the outer one is converted.
+  simba::Expr convert(Value v, bool underBitwise = false) {
+    if (++nodes > maxNodes)
+      return {};
+    APInt c;
+    if (matchPattern(v, m_ConstantInt(&c)))
+      return b.constant(c);
+    Operation *op = v.getDefiningOp();
+    if (!isTreeOp(op))
+      return leaf(v);
+    bool bitwiseOp =
+        isa<arith::AndIOp, arith::OrIOp, arith::XOrIOp, arith::ShRUIOp>(op);
+    if (underBitwise && !bitwiseOp)
+      return leaf(v);
+    ops.insert(op);
+    auto sub = [&](unsigned i) {
+      return convert(op->getOperand(i), bitwiseOp);
+    };
+    // x ^ -1 is bitwise not (SiMBA's linear form has no other constants
+    // inside bitwise operations).
+    if (auto x = dyn_cast<arith::XOrIOp>(op)) {
+      APInt k;
+      for (unsigned i = 0; i < 2; ++i)
+        if (matchPattern(op->getOperand(1 - i), m_ConstantInt(&k)) &&
+            k.isAllOnes()) {
+          simba::Expr inner = sub(i);
+          if (!inner)
+            return {};
+          bitwise = true;
+          return b.bitNot(inner);
+        }
+    }
+    simba::Expr x = sub(0);
+    if (!x)
+      return {};
+    if (auto sh = dyn_cast<arith::ShLIOp>(op)) {
+      APInt k;
+      (void)matchPattern(sh.getRhs(), m_ConstantInt(&k));
+      arith_ = true;
+      return b.shl(x, unsigned(k.getZExtValue()));
+    }
+    simba::Expr y = sub(1);
+    if (!y)
+      return {};
+    if (isa<arith::AddIOp>(op)) { arith_ = true; return b.add(x, y); }
+    if (isa<arith::SubIOp>(op)) { arith_ = true; return b.sub(x, y); }
+    if (isa<arith::MulIOp>(op)) { arith_ = true; return b.mul(x, y); }
+    if (isa<arith::AndIOp>(op)) { bitwise = true; return b.bitAnd(x, y); }
+    if (isa<arith::OrIOp>(op)) { bitwise = true; return b.bitOr(x, y); }
+    if (isa<arith::XOrIOp>(op)) { bitwise = true; return b.bitXor(x, y); }
+    if (isa<arith::ShRUIOp>(op)) { bitwise = true; return b.lshr(x, y); }
+    return leaf(v);
+  }
+
+  simba::Expr leaf(Value v) {
+    auto [it, inserted] = vars.try_emplace(v, leaves.size());
+    if (inserted)
+      leaves.push_back(v);
+    return b.variable(it->second);
+  }
+
+  simba::ExprBuilder b;
+  unsigned maxNodes;
+  unsigned nodes = 0;
+  bool arith_ = false, bitwise = false;
+  llvm::SmallPtrSet<Operation *, 16> ops; // distinct ops of the slice
+  llvm::DenseMap<Value, unsigned> vars;
+  SmallVector<Value> leaves;
+};
+
+unsigned countNodes(const simba::Expr &e) {
+  unsigned n = 1;
+  for (unsigned i = 0; i < e.numOperands(); ++i)
+    n += countNodes(e.operand(i));
+  return n;
+}
+
+/// Rebuilds `e` as arith ops, or returns null if it uses something that
+/// has no exact arith form here.
+Value rebuild(OpBuilder &b, Location loc, IntegerType t, const simba::Expr &e,
+              ArrayRef<Value> leaves) {
+  auto fold = [&](auto make) -> Value {
+    Value acc;
+    for (unsigned i = 0; i < e.numOperands(); ++i) {
+      Value x = rebuild(b, loc, t, e.operand(i), leaves);
+      if (!x)
+        return {};
+      acc = acc ? make(acc, x) : x;
+    }
+    return acc;
+  };
+  switch (e.kind()) {
+  case simba::Kind::Constant:
+    return arith::ConstantOp::create(
+        b, loc, t, b.getIntegerAttr(t, e.constant().zextOrTrunc(t.getWidth())));
+  case simba::Kind::Variable:
+    return e.variable() < leaves.size() ? leaves[e.variable()] : Value();
+  case simba::Kind::Add: {
+    // Terms c * t with c < 0 (and negative constants) are subtracted.
+    Value acc;
+    SmallVector<Value> negs;
+    for (unsigned i = 0; i < e.numOperands(); ++i) {
+      simba::Expr term = e.operand(i);
+      bool negated = false;
+      Value x;
+      if (term.kind() == simba::Kind::Constant &&
+          term.constant().isNegative()) {
+        negated = true;
+        x = arith::ConstantOp::create(
+            b, loc, t, b.getIntegerAttr(t, -term.constant()));
+      } else if (term.kind() == simba::Kind::Mul && term.numOperands() == 2 &&
+                 term.operand(0).kind() == simba::Kind::Constant &&
+                 term.operand(0).constant().isNegative()) {
+        negated = true;
+        APInt c = -term.operand(0).constant();
+        Value y = rebuild(b, loc, t, term.operand(1), leaves);
+        if (!y)
+          return {};
+        x = c.isOne() ? y
+                      : arith::MulIOp::create(
+                            b, loc,
+                            arith::ConstantOp::create(b, loc, t,
+                                                      b.getIntegerAttr(t, c)),
+                            y)
+                            .getResult();
+      } else {
+        x = rebuild(b, loc, t, term, leaves);
+      }
+      if (!x)
+        return {};
+      if (negated)
+        negs.push_back(x);
+      else
+        acc = acc ? arith::AddIOp::create(b, loc, acc, x).getResult() : x;
+    }
+    if (!acc)
+      acc = arith::ConstantOp::create(b, loc, t, b.getIntegerAttr(t, 0));
+    for (Value n : negs)
+      acc = arith::SubIOp::create(b, loc, acc, n);
+    return acc;
+  }
+  case simba::Kind::Mul:
+    return fold([&](Value a, Value c) { return arith::MulIOp::create(b, loc, a, c).getResult(); });
+  case simba::Kind::And:
+    return fold([&](Value a, Value c) { return arith::AndIOp::create(b, loc, a, c).getResult(); });
+  case simba::Kind::Or:
+    return fold([&](Value a, Value c) { return arith::OrIOp::create(b, loc, a, c).getResult(); });
+  case simba::Kind::Xor:
+    return fold([&](Value a, Value c) { return arith::XOrIOp::create(b, loc, a, c).getResult(); });
+  case simba::Kind::Not: {
+    Value x = rebuild(b, loc, t, e.operand(0), leaves);
+    if (!x)
+      return {};
+    Value ones = arith::ConstantOp::create(
+        b, loc, t, b.getIntegerAttr(t, APInt::getAllOnes(t.getWidth())));
+    return arith::XOrIOp::create(b, loc, x, ones);
+  }
+  case simba::Kind::Pow: {
+    if (e.operand(1).kind() != simba::Kind::Constant)
+      return {};
+    uint64_t k = e.operand(1).constant().getZExtValue();
+    if (k == 0 || k > 8)
+      return {};
+    Value x = rebuild(b, loc, t, e.operand(0), leaves);
+    if (!x)
+      return {};
+    Value acc = x;
+    for (uint64_t i = 1; i < k; ++i)
+      acc = arith::MulIOp::create(b, loc, acc, x);
+    return acc;
+  }
+  case simba::Kind::LShr: {
+    // Only a constant, in-range shift amount has the same meaning in arith.
+    if (e.operand(1).kind() != simba::Kind::Constant ||
+        e.operand(1).constant().uge(t.getWidth()))
+      return {};
+    Value x = rebuild(b, loc, t, e.operand(0), leaves);
+    Value s = rebuild(b, loc, t, e.operand(1), leaves);
+    if (!x || !s)
+      return {};
+    return arith::ShRUIOp::create(b, loc, x, s);
+  }
+  case simba::Kind::UDiv:
+  case simba::Kind::URem:
+    return {};
+  }
+  return {};
+}
+
+struct SimplifyMBAPass
+    : PassWrapper<SimplifyMBAPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SimplifyMBAPass)
+
+  SimplifyMBAPass() = default;
+  SimplifyMBAPass(const SimplifyMBAPass &o)
+      : PassWrapper(o), opts(o.opts), stats(o.stats) {}
+  SimplifyMBAPass(const SimplifyOptions &o, SimplifyStats *s)
+      : opts(o), stats(s) {
+    requireProof = o.requireProof;
+  }
+
+  StringRef getArgument() const override { return "mba-simplify"; }
+  StringRef getDescription() const override {
+    return "Simplify mixed boolean-arithmetic expressions with SiMBA";
+  }
+  void getDependentDialects(DialectRegistry &r) const override {
+    r.insert<arith::ArithDialect>();
+  }
+
+  Option<bool> requireProof{*this, "require-proof",
+                            llvm::cl::desc("accept only exact results"),
+                            llvm::cl::init(true)};
+
+  void runOnOperation() override {
+    opts.requireProof = requireProof;
+    SimplifyStats local;
+    SimplifyStats &st = stats ? *stats : local;
+    // Every tree op is a candidate, in program order, so inner slices are
+    // simplified before the slices that contain them.
+    SmallVector<Operation *> roots;
+    getOperation().walk([&](Operation *op) {
+      if (isTreeOp(op))
+        roots.push_back(op);
+    });
+    for (Operation *op : roots) {
+      if (op->use_empty())
+        continue;
+      auto t = cast<IntegerType>(op->getResult(0).getType());
+      Converter conv(t.getWidth(), opts.maxNodes);
+      simba::Expr e = conv.convert(op->getResult(0));
+      if (!e || !conv.arith_ || !conv.bitwise)
+        continue;
+      unsigned before = countNodes(e);
+      if (before < opts.minNodes)
+        continue;
+      ++st.candidates;
+      // Linear MBAs come back exact by construction; anything else is
+      // proven with Z3 before it is used.
+      simba::Result r = simba::simplify(e);
+      if (r.status == simba::Status::Simplified &&
+          r.guarantee == simba::Guarantee::Sampled && opts.requireProof) {
+        simba::Options prove;
+        prove.prove = true;
+        r = simba::simplify(e, prove);
+      }
+      bool exact = r.guarantee == simba::Guarantee::Construction ||
+                   r.guarantee == simba::Guarantee::Proven;
+      if (r.status != simba::Status::Simplified ||
+          (opts.requireProof && !exact)) {
+        ++st.rejected;
+        continue;
+      }
+      // Rebuild, and keep it only if it needs fewer (non-constant) ops than
+      // the slice it replaces.
+      struct Counter : OpBuilder::Listener {
+        void notifyOperationInserted(Operation *op,
+                                     OpBuilder::InsertPoint) override {
+          created.push_back(op);
+        }
+        SmallVector<Operation *> created;
+      } counter;
+      OpBuilder b(op, &counter);
+      Value v = rebuild(b, op->getLoc(), t, r.expr, conv.leaves);
+      unsigned newOps = llvm::count_if(counter.created, [](Operation *o) {
+        return !isa<arith::ConstantOp>(o);
+      });
+      if (!v || newOps >= conv.ops.size()) {
+        for (Operation *o : llvm::reverse(counter.created))
+          if (o->use_empty())
+            o->erase();
+        ++st.rejected;
+        continue;
+      }
+      op->getResult(0).replaceAllUsesWith(v);
+      ++st.simplified;
+      if (st.examples.size() < st.maxExamples) {
+        std::string at;
+        llvm::raw_string_ostream os(at);
+        op->getLoc().print(os);
+        st.examples.push_back(at + ": " + e.str() + " -> " + r.expr.str());
+      }
+    }
+  }
+
+  SimplifyOptions opts;
+  SimplifyStats *stats = nullptr;
+};
+
+} // namespace
+
+std::unique_ptr<Pass>
+heber::mba::createSimplifyMBAPass(const SimplifyOptions &options,
+                                  SimplifyStats *stats) {
+  return std::make_unique<SimplifyMBAPass>(options, stats);
+}
+
+void heber::mba::registerMBAPasses() { PassRegistration<SimplifyMBAPass>(); }

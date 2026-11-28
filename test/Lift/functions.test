@@ -1,0 +1,16 @@
+# Unobfuscated compiled functions round-trip: lifted + JIT vs. Unicorn.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/basic.c -o %t
+# RUN: heber-difftest %t --trials=50 \
+# RUN:   --func=add3 --func=abs_diff --func=popcount_loop --func=fib:small \
+# RUN:   --func=clamp --func=mix --func=byte_ops --func=divmod --func=rotl13 \
+# RUN:   --func=sign_of --func=sum_array:ptr,small --func=swap_mem:ptr,ptr \
+# RUN:   --func=mul_hi --func=s16 --func=bswap64 --func=switchy | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-16: PASS
+
+# The same functions after stack promotion (SysV).
+# RUN: heber-difftest %t --trials=50 --promote-stack=sysv \
+# RUN:   --func=add3 --func=abs_diff --func=popcount_loop --func=fib:small \
+# RUN:   --func=clamp --func=mix --func=byte_ops --func=divmod --func=rotl13 \
+# RUN:   --func=sign_of --func=sum_array:ptr,small --func=swap_mem:ptr,ptr \
+# RUN:   --func=mul_hi --func=s16 --func=bswap64 --func=switchy | FileCheck %s

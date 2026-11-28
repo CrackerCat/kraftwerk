@@ -1,0 +1,7 @@
+# Unsupported instructions are reported with address and disassembly.
+# RUN: not heber-lift --hex="cd 80 c3" 2>&1 | FileCheck %s --check-prefix=UNSUP
+# UNSUP: error: 0x1000: no semantics for 'int 0x80'
+
+# Undecodable bytes.
+# RUN: not heber-lift --hex="0f 0b 06" --func=0x1002 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: error: 0x1002: undecodable instruction

@@ -1,0 +1,13 @@
+# mov ah, bl; mov ecx, edx; add si, 1; ret
+# RUN: heber-lift --hex="88 dc 89 d1 66 83 c6 01 c3" -O | FileCheck %s
+
+# AH write is an insert at bit 8; a 32-bit write zero-extends; a 16-bit
+# write is an insert at bit 0.
+# CHECK-DAG: %[[BL:.*]] = mach.slice %arg3[0] : i64 -> i8
+# CHECK-DAG: %[[RAX:.*]] = mach.insert %[[BL]] into %arg0[8] : i8 into i64
+# CHECK-DAG: %[[EDX:.*]] = mach.slice %arg2[0] : i64 -> i32
+# CHECK-DAG: %[[RCX:.*]] = arith.extui %[[EDX]] : i32 to i64
+# CHECK-DAG: %[[SI:.*]] = mach.slice %arg6[0] : i64 -> i16
+# CHECK-DAG: %[[SUM:.*]] = arith.addi %[[SI]], %{{.*}} : i16
+# CHECK-DAG: %[[RSI:.*]] = mach.insert %[[SUM]] into %arg6[0] : i16 into i64
+# CHECK: return %[[RAX]], %[[RCX]], %arg2, %arg3, %{{.*}}, %arg5, %[[RSI]],

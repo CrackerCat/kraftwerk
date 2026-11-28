@@ -1,0 +1,275 @@
+# Heber handover (2026-11-28, updated end of session 3, part 8)
+
+Start here in a new session. Milestone 1 is done, including the polish round: compiled, unobfuscated x86-64 functions lift to `mach`, export to LLVM and match Unicorn on random state, and 99.99% of the functions in the locally built LLVM tools and 99.84% in unprotected Windows binaries lift without gaps. Under a calling convention (`--abi=sysv|win64`: stack promotion plus state pruning) compiled functions reduce to their computation; `clz32` matches Saturn instruction for instruction after LLVM -O2, and lane-wise SSE code becomes LLVM vector code (`guarded`: 228 instructions against Saturn's 282). Milestone 2 has started: `--resolve` resolves jump tables, constant computed jumps and constant conditional branches by iterating lift and simplify, exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's project) is linked as a library and `--mba` simplifies linear MBAs exactly. All 27 lit tests pass (2 need a SiMBA build) (`ninja -C build check-heber`, about 45 s; `Lift/forms.test` takes 30 s of that).
+
+## Where things are
+
+| What | Where |
+| --- | --- |
+| Heber repo | `/home/adam/github/heber` (git init, branch `main`, nothing committed yet) |
+| Design (condensed) | `docs/design.md` in this repo |
+| Design (full doc with architecture diagram) | https://claude.ai/artifact/HaHNcdfXtfwWDU4ZGqcJif (private Claude Doc) |
+| Predecessor: Saturn (remill + LLVM 21 + SiMBA) | `/home/adam/saturn_21_1/saturn`, branch `fix-cfg-recovery-pointer-memory` |
+| SiMBA (public fork, GPL) | `/home/adam/saturn_21_1/saturn/build_SiMBA++/Simba-`, branch `main` |
+| SiMBA core library work | worktree `/home/adam/github/simba-core`, branch `core-library`, commit 31ac437 (local, not pushed; see "MBA" below) |
+| Saturn's LLVM build | `/home/adam/saturn_21_1/saturn/build_llvm` (21.1.8, **built without MLIR**) |
+| Heber's LLVM+MLIR 23.1.6 | `/home/adam/llvm/23.1.6/{src,build,install}` (see Toolchain) |
+
+## Rules carried over
+
+- **NDA:** the VM samples are under NDA. Never put the protector's name or sample names in commits, code, docs or test names in any public repo, Heber included. Use neutral names such as `sample-low`/`sample-high`. Private samples go in `corpus-private/`, which is gitignored.
+- Commit only when the user asks. End messages with the attribution lines the session provides.
+- The shell is zsh: use `${=VAR}` to word-split.
+- SiMBA sources are CRLF: edit them byte-wise.
+- Saturn and SiMBA working trees hold a colleague's uncommitted work. Never commit or revert it; stage only your own hunks.
+
+## Saturn state at handover (for comparison baselines)
+
+- Latest Saturn commits:
+  - 8ac9360: lane-shuffle and `(X&N)+~(X|N)` folds.
+  - 30de95d: MBA chain folds; opt-in state forwarding via `SATURN_STATE_FWD=1`.
+  - 2215690: dead remill state-store elimination.
+- Latest SiMBA commit: 3796ce5, a reduced Z3 budget for shapes that came back unknown (`SIMBA_NO_UNKNOWN_DISCOUNT=1` disables it).
+- Forwarding stays opt-in. It fixes precision, but on the main VM target (0x140836640) it makes each next-PC SiMBA call ~10x costlier: >900 s, against ~340 s without.
+- Known issues the new folds expose:
+  - 0x14035E770 now resolves its handler dispatch and times out following the VM.
+  - 0x1417B06E0 lifts to `unreachable`: `mustprogress` deletes the exitless VM loop after an opaque predicate is proven.
+- Baselines:
+  - 50 core stubs: 234 s without forwarding.
+  - 48 extra stubs: 4,446 s total.
+  - Saturn test suite: 17/24. The known failures are aes, args, binsec0, buffer, gotos, vm, vm_linux.
+- Stub harness: `run_stubs.py` in the old session's scratchpad (`/tmp/claude-1000/...`). It may be gone after a reboot; if so, rebuild it from the Saturn notes.
+
+These numbers are the bar Heber's milestones 2–4 have to beat (see docs/design.md, Milestones).
+
+## Toolchain (settled 2026-11-27)
+
+- **Pinned: LLVM/MLIR 23.1.6**, the newest release on that date. Neither Arch nor CachyOS packages `mlir`, and the release tarballs have no assertions, so it is built from source:
+  - Source: `/home/adam/llvm/23.1.6/src`. Build: `.../build`. Install prefix: `.../install`.
+  - Flags: Release, `LLVM_ENABLE_ASSERTIONS=ON`, projects `mlir`, targets `X86;AArch64`, clang + lld, RTTI on, `LLVM_INSTALL_UTILS=ON` (installs FileCheck, not and count).
+  - The full configure line is recorded in `build/CMakeCache.txt`.
+  - A full build and install took about 15 min on 32 cores.
+- Configure Heber with:
+  `cmake -G Ninja -S . -B build -DMLIR_DIR=/home/adam/llvm/23.1.6/install/lib/cmake/mlir -DLLVM_EXTERNAL_LIT=/home/adam/llvm/23.1.6/build/bin/llvm-lit -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLLVM_USE_LINKER=lld -DCMAKE_BUILD_TYPE=Release`
+  Then run `ninja -C build check-heber`.
+- System LLVM is 23.1.5; do not build Heber against it, since it has no MLIR.
+- LLVM 23 lit no longer accepts `ShTest(execute_external=True)`; Heber uses the internal shell.
+- Installed system-wide: **zydis 4.1.1** (the session-1 note said otherwise; it is there), capstone 5.0.9, unicorn 2.1.4 (C library and Python bindings), z3 is available as a package (4.16) but not installed.
+- `cmake/Dependencies.cmake` uses the system Zydis and falls back to fetching v4.1.1 pinned by commit. Unicorn comes from pkg-config.
+- Not available: bitwuzla (no Arch package).
+- SiMBA links a Z3 from Saturn's own deps: check `saturn/deps` or the SiMBA CMake cache before adding another copy.
+
+## What exists (milestone 1)
+
+### `mach` dialect (`include/heber/Dialect/Mach/MachOps.td`)
+
+- Type `!mach.mem` (memory state token). Ops: `slice`, `insert`, `undef`, `flag`, `load`, `store` (all Pure, ordered only by the token), `call`, `opaque` (environment query, not pure), `concat` (bit fields, first in the low bits; the front end builds lane-wise results with it), `bitcast` (integer <-> vector of lanes, lane 0 low), and the terminators `jump_indirect` and `trap`.
+- Plain computation uses `arith`, direct branches `cf`, functions `func`.
+- Lazy flags, one SSA i1 per flag: `%zf = mach.flag zf, sub(%a, %b)`.
+  - Operations: add, sub, adc, sbb, logic, inc, dec, neg, shl, shr, sar, rol, ror, umul, smul.
+  - Flags an operation leaves undefined are verifier errors; the front end emits `mach.undef` instead.
+  - `lib/Dialect/Mach/FlagSemantics.cpp` defines each flag twice: APInt evaluation (folder) and arith emission (export).
+  - **`heber-flagcheck` checks both against Unicorn**: about 177k checks over every op, flag and width, including shift counts beyond the width. 0 failures. This found and fixed the 8/16-bit shift CF for counts beyond the width.
+- Folders: slice/insert simplification, flags of constants, CF/OF of logic = 0.
+- Canonicalization turns flag conditions into comparisons. Each rewrite is an identity of the checked flag definitions:
+  - zf/cf of sub → `cmpi eq/ult`; zf of dec/inc → `a == 1` / `a == -1`; zf/sf of logic → `== 0` / `< 0`.
+  - sf^of of sub → `slt`; `ult|eq` → `ule`, `slt|eq` → `sle`.
+  - So `cmp; jl` becomes `cmpi slt`.
+
+### Export (`lib/Conversion/MachToLLVM`)
+
+- `-mach-vectorize` (`lib/Conversion/MachToLLVM/MachVectorize.cpp`): a `mach.concat` whose parts compute the same expression per lane becomes that expression on vectors (SLP over the lane trees). Leaves: lane-aligned slices of up to two values (a `mach.bitcast` view or a `vector.shuffle`), constants (dense vector), one shared value (`vector.broadcast`), `mach.undef`. Supported ops: arith and elementwise math. Runs in `heber-lift -O`/`--abi` (`--no-vectorize` keeps lanes scalar) and always in `heber-difftest` (forms and functions), so every SSE form is checked through it; a planted wrong shuffle mask failed 386 of 2150 encodings.
+- `-mach-expand`: slice, insert, concat and flag become arith.
+- `-convert-mach-to-llvm`:
+  - `!mach.mem` becomes an unused i1; load/store become `inttoptr` + align-1 `llvm.load`/`llvm.store` in block order.
+  - **The token-order check runs first.** It rejects IR where a use of a memory state can execute after a store replaced it (a load, a second store, or a call, branch or return passing it on), because export puts all states into one memory in block order. "Can execute after" is path-aware: the store comes first in the same block, or the use is reachable from the store's block without passing the block that defines the state. Uses in branches that exclude each other are fine (stack promotion and block-argument cleanup produce them).
+  - undef → `freeze poison`; `trap` → `llvm.intr.trap`; `mach.bitcast` → `llvm.bitcast`; vector and ub ops through MLIR's VectorToLLVM/UBToLLVM patterns.
+  - Calls go to `__heber_call.<results>.from.<args>`; `jump_indirect` goes to `__heber_jump_indirect(target, ...)`; `mach.opaque "k"` goes to `__heber_k(args)` (cpuid: `i128 (i32 leaf, i32 subleaf)`, eax in the low bits; xgetbv: `i64 (i32)`; rdtsc: `i64 ()`, edx:eax).
+  - Never adds `mustprogress`.
+
+### x86-64 front end
+
+- **Semantics spec**:
+  - `include/heber/Target/X86/SemanticsBase.td` holds the spec language, `lib/Target/X86/X86Semantics.td` the semantics.
+  - 347 mnemonics:
+  - Integer: ALU, shifts/rotates (incl. rcl/rcr), shld/shrd, mul/imul/div/idiv, bt*, bsf/bsr/tzcnt/lzcnt/popcnt, xadd/cmpxchg (`lock` ignored: single-threaded semantics), cmov/set/jcc, push/pop/leave/call/ret, movzx/movsx/lea/xchg/bswap, cbw..cqo, clc/stc/cmc/cld, rd/wr fs/gs base.
+  - System: cpuid/xgetbv/rdtsc (`mach.opaque`), `int 0x29` (__fastfail, a trap; other vectors are refused), fences (no-ops), ldmxcsr (dropped, see MXCSR below), stmxcsr (stores 0x1F80), non-temporal stores (plain stores).
+  - String instructions movs/stos/lods/cmps/scas, plain and rep/repe/repne (the lifter builds the rcx loop).
+  - SSE/SSE2/SSSE3/SSE4.1 integer: moves, logic, add/sub (incl. saturating), compares, min/max, multiplies, pmaddwd, psadbw, pavg, pabs, shifts (incl. pslldq/psrldq), unpack/pack, pshufd/lw/hw/b, shufps/pd, palignr, blends, pinsr/pextr, pmovzx/sx, pmovmskb/movmskps/pd, ptest, partial moves (movss/sd/lps/hps/lhps/hlps).
+  - SSE floating point (scalar and packed single/double): add/sub/mul/div/min/max/sqrt, cmpss-style predicates, ucomis/comis, cvtsi2s*, cvt(t)s*2si, cvtss2sd/cvtsd2ss, cvtdq2pd/ps, cvt(t)ps2dq, cvtps2pd/cvtpd2ps, cvt(t)pd2dq, movddup/movsldup/movshdup.
+- **`utils/heber-tblgen -gen-x86-semantics`** compiles the spec into C++ calls on `SemBuilder`. The grammar is in the file header. Besides `bind`/`set` it has `setif` (conditional register write that keeps the full old value, for cmpxchg/bsf) and `lanes` (a per-lane lambda: `(lanes 16, $x, $y, (op 0), (op 1), (add $x, $y))`; lane results may change width, so packs and interleaves are lane maps too).
+- **`SemBuilder`** (`include/heber/Target/X86/SemBuilder.h`) handles x86 operand rules:
+  - 32-bit writes zero-extend; 8/16-bit writes and AH..BH become `mach.insert`.
+  - Memory operands are base+index*scale+disp; RIP-relative is folded to a constant.
+  - Shifts are safe for counts >= width, also for counts wider than the operand (psllq with an xmm count); division by zero uses a divisor of 1 (hardware raises #DE; LLVM would be UB).
+  - Reads see instruction-start state. Writes commit at `finish()`. `call` emits `mach.call` after the push.
+  - An XMM register operand always reads all 128 bits: Zydis' operand sizes do not say which part an instruction reads (`movhlps` reports 64 for the high half). Specs slice explicitly; writes narrower than 128 go to the low bits.
+  - fs/gs-relative addresses add the segment base from the machine state.
+  - Floating point goes through `arith` float ops on bitcast bit patterns (default MXCSR: round to nearest, no DAZ/FTZ, status bits not modelled). minss/maxss select on the original bits (x86 returns the second operand on NaN and ±0). cvtt*2si returns the integer indefinite value out of range, guarded so `fptosi` never sees an out-of-range input. Bit counts use the `math` dialect (lowered with MathToLLVM).
+- **Machine state** (`MachineState.h`), as function args and block args: 16 GPRs (i64), 6 flags (i1), 16 XMM (i128), fs base and gs base (i64), mem: 41 values. The C struct layout for test wrappers is `StateLayout` (416 bytes).
+- **Lifter** (`lib/Target/X86/Lifter.cpp`):
+  - Recursive descent over direct branches, then one block per leader, with the full state as block arguments; canonicalization removes the redundant ones.
+  - Indirect jumps become `mach.jump_indirect`.
+  - Noreturn analysis: a direct callee with no reachable `ret` (following branches and returning calls; indirect jumps count as returning) is noreturn, and a call to it ends the block with `mach.trap`. Without it, `call __stack_chk_fail` fell through into the next function.
+  - rep string instructions get their own block (header tests rcx, body runs one iteration). DF is assumed clear; `std` has no semantics, so it cannot be lifted silently wrong. String instructions with 32-bit addresses or fs/gs overrides are errors.
+  - Unsupported or undecodable code is a located error (`loc("0x...")`).
+  - `LiftOptions::onUnsupported` turns those errors into callbacks (coverage surveys).
+  - Optional `<name>.state(ptr)` wrapper for JIT tests.
+- **Stack promotion** (`lib/Target/X86/PromoteStack.cpp`, pass `x86-promote-stack{convention=none|sysv|win64 stack-arg-bytes=64}`; `addPromoteStackPipeline` runs it twice with canonicalize/CSE):
+  - Stack-pointer analysis classifies every i64 as entry rsp + constant, unrelated, or derived from rsp in an untracked way, meeting over block arguments (frame pointers, rsp after push/pop).
+  - Accesses at known offsets form slots. A slot is promoted when it lies below the entry rsp, does not partially overlap another slot, and lies below every escaped address (an address rsp+c stored to memory or passed in an argument register makes the slots from c up stay in memory). An untracked rsp-derived address (`and rsp, -16`, alloca) makes the pass skip the function.
+  - Promoted slots become SSA values carried in block arguments. A store stays only if code outside the function body can read it before it is overwritten: a callee (its return address and stack argument area), a return (slots above the returned rsp), an indirect jump (all slots without a convention; with one, the live stack, plus the SysV red zone unless the jump is a tail call through a fixed address).
+  - A load of other memory that repeats an earlier load across stores to promoted slots reuses it (memory states are compared up to such stores, also through block arguments). Together with the removal of trivial block arguments (a register a loop passes along unchanged, which the canonicalizer keeps), this proves stack-protector checks: in `test/Inputs/more.c` every `__stack_chk_fail` call disappears except where an unknown store (atomics on `*p`) could hit the canary.
+  - Without a convention, functions with calls are left alone. With one: a call returns with rsp + 8, slots below the call's rsp become `mach.undef` after it, the return address slot and the Win64 home space are reloaded, and other stack-argument slots are assumed unchanged (compiled callers never read their outgoing arguments back).
+- **State pruning** (`lib/Target/X86/PruneState.cpp`, pass `x86-prune-state{convention=sysv|win64}`; `addAbiPipeline` = prune + the stack-promotion pipeline):
+  - At `return`, only return registers (SysV rax, rdx, xmm0, xmm1; Win64 rax, xmm0), callee-saved registers (Win64 incl. rsi, rdi, xmm6-15), rsp, fs/gs bases and memory stay; the rest becomes `mach.undef`.
+  - At calls, operands other than argument registers (SysV also rax) and callee-saved registers become `mach.undef`, and the callee-saved results are replaced by the operands. Tail calls through a fixed address get the call-operand treatment.
+  - `ConventionInfo` (in `Passes.h`) holds the register sets. `heber-difftest` keeps its own copy of the conventions on purpose: with a shared table a planted mistake (rax missing from the SysV return registers) went unnoticed.
+- **Image constants** (`lib/Target/X86/FoldImageLoads.cpp`, `createFoldImageLoadsPass(image)`): a load from a constant address in a segment that is not writable becomes the bytes there. Runs in `heber-lift -O`/`--abi`/`--promote-stack`/LLVM export and always in `heber-difftest`'s function mode.
+- **Control-flow resolution** (`lib/Target/X86/Resolve.cpp`, `liftFunctionResolved`; `heber-lift/heber-difftest --resolve`):
+  - Repeats: lift with what is known, simplify a copy (every canonicalization pattern except `cf`'s, so blocks keep their identity and the lifter's block addresses stay valid; CSE; read-only image loads; stack promotion; with a convention also state pruning), then inspect the reachable code. Stops when nothing new is learnt (FileCheck functions: 1-3 iterations).
+  - A jcc whose condition became constant: the next lift decodes only the taken side; the untaken side becomes a stub block (`mach.jump_indirect` to its address), so the lift stays exact even if the proof were wrong. A decision whose stub becomes reachable again (more code was resolved, the condition no longer folds) is revoked.
+  - A `mach.jump_indirect` with a constant target gets that target. A jump table (`target = K + ext(load(C + idx*s))` or `load(C + idx*s)`, entries in a read-only segment) gets every executable entry; the index range comes from `llvm::ConstantRange` over arith, refined by the conditions on the single-predecessor edges above the jump and on the edges into block arguments, also when the compare is on the low bits of the index (`cmp ebp, 6` bounding `rbp`) and the upper bits are known zero.
+  - The lifter emits known targets as `cf.switch` whose default stays `mach.jump_indirect`: incomplete or over-approximated sets are never wrong. In resolution mode untranslatable code becomes exact stand-ins (`LiftOptions::stubUntranslatable`): undecodable bytes trap (#UD), unmapped code or an instruction without semantics becomes a jump to its address.
+- **Import names**: `BinaryImage::importAt(slot)` from PE import address tables ("dll!name") and ELF `JUMP_SLOT`/`GLOB_DAT` relocations. Calls and jumps through such a slot carry `heber.import = "name"`.
+- **MBA simplification** (`lib/MBA/SimplifyMBA.cpp`, pass `mba-simplify`; `heber-lift/heber-difftest --mba`; built only with `-DHEBER_SIMBA_DIR=/home/adam/github/simba-core -DZ3_DIR=/usr/lib/cmake/z3`):
+  - SiMBA's `SiMBACore` library is built as an ExternalProject against Heber's LLVM 23 (its flags differ: exceptions, Z3) and imported as `SiMBA::Core`. `HEBER_HAVE_SIMBA` guards the code; lit feature `simba`.
+  - Every scalar integer op of add/sub/mul/and/or/xor and constant shifts is a candidate, in program order, so inner slices are simplified before the slices containing them. Abstraction: arithmetic under a bitwise operator is a leaf, so each slice is a linear MBA over its leaves; `x ^ -1` is bitwise not.
+  - A result is used only if exact (`Construction` for linear MBAs; `Sampled` results are re-run with Z3 and must come back `Proven`) and if its rebuild needs fewer non-constant arith ops than the slice. Negated terms rebuild as `subi`. `lshr` only with a constant in-range amount; div/rem results are dropped.
+  - sample-low: 77 candidates, 2 simplified (both `~x*1234 + 47282 -> 46048 - 1234*x` in the protected section); most candidates are ordinary compiled code that is already minimal.
+- **SiMBA side (branch `core-library`, worktree above, commit 31ac437, not pushed):** a `SiMBACore` static library target (core simplifiers without `LLVMParser`/`InvariantFold`/pass/CLI; links LLVMSupport/Core/IRReader and Z3), `-DSIMBA_CORE_ONLY=ON` to build only that, the tree API `include/simba/Core.h` (`ExprBuilder`, `simplify`, `Result{status, guarantee, expr}`; strings stay internal), `tests/core_api_test.cpp` (independent evaluator), a README section. The four `cl::opt`s the router needs moved from `LLVMParser.cpp` to `CoreOptions.cpp` (the only edit to a file the colleague has uncommitted changes in; their hunks do not touch those lines). Checked: full SiMBA build against LLVM 21 (SiMBA++, LSiMBA++, SiMBAPass, mba_cli) and the CLI; 6000 dataset MBAs (`data/e1_*`, `e2_3vars`, `e3_2vars`, `e4_2vars`) all valid; core-only build against LLVM 23. SiMBA's top-level legacy sources are CRLF, the newer ones LF; edits keep each file's convention.
+- **`BinaryImage`** (`lib/Support`): ELF/PE/Mach-O via `llvm::object`, plus `fromBytes` for raw code. Segment permissions come from `SHF_WRITE`/`SHF_EXECINSTR` (ELF) and `IMAGE_SCN_MEM_*` (PE); `readOnlyBytes` serves constant data. (Before, every ELF data section counted as writable, `.rodata` included.) `functions()` lists ELF function symbols (static and dynamic), and for PE the exports, the non-chained `.pdata` entries and the entry point.
+  - PE sections are mapped at their full virtual size, with permissions from `IMAGE_SCN_MEM_EXECUTE/WRITE` (protected binaries put code in sections without `IMAGE_SCN_CNT_CODE`).
+  - When `llvm::object` rejects a PE because a data directory points outside the image (one protected game binary claims a 128 MB import table), the loader retries on a copy with those directories cleared.
+
+### Tools
+
+- `heber-opt`: mlir-opt with Heber's dialects and passes.
+- `heber-lift BINARY --func=SYM|0xADDR [-O] [--emit=mach|llvm] [--state-wrapper]`, or `--hex="48 01 d8 c3" [--base=0x1000]` for raw bytes. `--abi=sysv|win64` applies a calling convention (state pruning plus stack promotion, implies -O); `--promote-stack=none|sysv|win64 [--stack-arg-bytes=N]` adds stack promotion alone. `--resolve [--resolve-stats]` resolves control flow (with the convention of `--abi`/`--promote-stack`). `--list-semantics` prints the supported mnemonics, `--list-functions` the known function starts. `--survey-promote=CONV` also runs the `--abi` pipeline (or stack promotion alone for `none`) on every gap-free function and reports total ops and memory ops before/after and why stack promotion skipped functions. `--survey --resolve` lifts with resolution and counts tables, constant targets, constant branches and what is left (`--survey-unresolved` prints each unresolved jump with the shape of its target). `--survey` lifts every known function (or each `--func`), follows direct calls to further functions (`--survey-follow`, on by default), and prints the number of lifted instructions per executable segment and the unsupported mnemonics ranked by the number of functions they affect, with examples.
+- `heber-difftest`:
+  - `BINARY --func=NAME[:argkinds]` lifts, JIT-compiles (MLIR ExecutionEngine) and compares registers, XMM, segment bases, stack and scratch memory against Unicorn over random states. Arg kinds: `any`, `small`, `ptr`; `nan32`/`nan64` make XMM lanes that are NaN on both sides compare equal (NaN payloads are not modelled). Calls out of the function resolve to an aborting stub. `--promote-stack=CONV` runs stack promotion first and then ignores the stack below the final rsp, which is dead. `--abi=CONV` runs the ABI pipeline and compares only the registers the convention defines at return (arguments go to rcx/rdx/r8/r9 for win64).
+  - `--forms` tests about 1000 instruction forms, each followed by `ret`, and also compares the flags the instruction defines. Zydis's undefined-flags mask is used; OF of shifts and rotates is compared exactly when the count is an immediate 1 (Zydis marks it undefined for every count, so count-1 OF of rol/ror was not tested before this round), and excluded otherwise. Unicorn starts with MXCSR = 0x1F80, as a process does.
+    - Encoding: Zydis' encoder with random registers, immediates and memory operands. String instructions use raw bytes.
+    - Per-form input setup (`Form::Init`): sparse sources for bit scans; rAX equal to the destination for cmpxchg; small shift counts; float lanes with conversion boundaries, ±0, ±inf and NaN; string pointers with equal runs.
+  - Unicorn runs as a Haswell (so tzcnt/lzcnt are not bsf/bsr), with fs/gs bases pointing into the scratch buffer.
+  - Image segments, stack and scratch are mapped at the same addresses in the host and in Unicorn, because lifted code touches real addresses.
+- `heber-flagcheck`: the flag differential test.
+
+### Tests (`test/`, 27 lit tests)
+
+- Dialect roundtrip, invalid IR, canonicalization (incl. flag conditions, concat/bitcast folds), flag folding, expansion, LLVM export (incl. vectors), token order, `mach-vectorize` (`Conversion/MachToLLVM/vectorize.mlir`).
+- Lifting from hex: cmov, sub-registers, loop + indirect jump, error messages, fs/gs, rep loops, noreturn calls, environment queries / `int 0x29` / MXCSR (`Lift/environment.test`).
+- `Lift/abi.test`: callee-saved forwarding across a call; `more.c` under `--abi=sysv` (17 functions; `clz32` has no memory access left); `test/Inputs/msabi.c` (`ms_abi` functions: stack arguments above the home space, callee-saved xmm6-15, a protected buffer) under `--abi=win64`.
+- `Lift/promote-stack.test`: push/pop forwarding, dead stores at return, stores kept for an indirect jump, escaped slots, calls without and with a convention.
+- `Lift/resolve.test`: `test/Inputs/switch.c` (a jump table in a loop; a computed `jmp rax` that folds to a constant and a stack-based constant branch skipping junk bytes) with `--resolve`, against Unicorn.
+- `Lift/imports.test`: GOT-slot calls and tail jumps in a `-fno-plt` shared object are named.
+- `MBA/simplify.mlir`, `Lift/mba.test` (REQUIRES simba): nested linear MBAs, `~y` as xor, plain code untouched; inline-assembly MBAs in `test/Inputs/mba.c` reduce to add/sub/xor and match Unicorn.
+- `Lift/pe.test`: a PE image built with yaml2obj from `test/Inputs/pe-small.yaml` (code in an executable section without `CNT_CODE`, a chained `.pdata` entry, a function found only through a call).
+- `Lift/forms.test`: all forms vs Unicorn.
+- `Lift/functions.test`: compiles `test/Inputs/basic.c` (16 functions: loops, cmov, mul/div, 8/16-bit, SSE `paddq`/`pshufd`, memory) and checks each against Unicorn.
+- `Lift/functions-more.test`: compiles `test/Inputs/more.c` with `-fstack-protector-all` (17 functions: canary, scalar/packed FP, conversions, bit scans, atomics, vectorized `psadbw` loop, `rep movsb`, `repne scasb`) and checks each, also after stack promotion (SysV); the promoted `clz32` has no `__stack_chk_fail` call left; `--survey` reports no gaps. `Lift/functions.test` also runs promoted.
+
+### Coverage survey (2026-11-27)
+
+The system packages on this machine are built for znver4 (AVX-512 everywhere), so they are not a baseline corpus. The locally built LLVM 23 tools are plain x86-64 with symbols: `heber-lift --survey ~/llvm/23.1.6/install/bin/{llc,lli,llvm-objdump,FileCheck}`.
+
+| | functions | lifted without gaps |
+| --- | --- | --- |
+| before this round | 162649 | 86482 (53%) |
+| now | 162649 | 162631 (99.99%) |
+
+The remaining gaps: cpuid/xgetbv (9 functions, runtime CPU dispatch; supported since) and AVX/AVX-512 (4 functions, hand-written SIMD).
+
+#### PE corpus (2026-11-28)
+
+- **The four protected samples** in Saturn's tests folder (`sample-low/normal/high/maximum`): 405 functions each, 287 from `.pdata` and 118 found through calls. 404 lift without gaps; the last one is a runtime-library math routine on its AVX/FMA path. The samples are layered: an entry stub touches the image pages and jumps to a second stub, which runs a loader that fixes up an encrypted data section through `VirtualProtect`/`GetProcAddress` before the runtime library starts. The protected code sits in an executable, writable section (about 2.7k lifted instructions in it per sample). More of it is reached only through indirect jumps (milestone 2) or exists only after the loader ran.
+- **Unprotected Windows binaries from ~/Games** (Qt5Core, an MSVC application exe, the Epic Online Services SDK, Wine's MinGW-built d3d11, mfc140u, d3d12SDKLayers): 139242 functions, 139016 (99.84%) without gaps. What is left: VEX/AVX (CRT math and memcpy paths, the largest group), x87 (the MinGW DLL), crc32.
+- **Two game binaries are encrypted on disk**: their `.pdata` points into ciphertext (the survey sees `iretd`, `in`/`out` and 25k undecodable functions). They need a memory dump before static lifting means anything.
+
+#### Saturn comparison (2026-11-28)
+
+Same functions from `test/Inputs/more.c`, LLVM IR after `opt -O2`, instructions in the function body excluding the state-struct return (`heber-lift --abi=sysv --emit=llvm`; Saturn: `saturn -i BIN -f ADDR -o out.ll -saturn-unfold-function=__unfold_function_sysv -function-name=NAME -saturn-keep-ram=false`, its test-suite flags):
+
+| function | Heber | Saturn |
+| --- | --- | --- |
+| clz32 | 8 | 8 |
+| guarded | 228 (433 before `mach-vectorize`) | 282 |
+| dot | 93 | 1 (`ret i64 0`: the double result in xmm0 is lost by Saturn's integer-only SysV wrapper) |
+
+Before `mach-vectorize`, Heber's lane-wise SSE code was scalar slices and LLVM could not vectorize it back (433 instructions); now `guarded` is smaller than Saturn's output. Heber lifts a function in about 4 ms, Saturn in 85-200 ms.
+
+ABI pipeline over whole binaries (`--survey-promote`): FileCheck (sysv) all ops 399303 → 300629 (−25%), Qt5Core (win64) 2056996 → 1477335 (−28%); no invalid IR.
+
+#### Resolution survey (2026-11-28)
+
+`heber-lift --survey --resolve --survey-promote=CONV`:
+
+| binary | jump tables | constant branches (revoked) | left: imports / stubs / unresolved |
+| --- | --- | --- | --- |
+| FileCheck (sysv) | 112 | 119 (21) | 392 / 81 / 116 |
+| Qt5Core.dll (win64) | 323 | 1683 (505) | 324 / 974 / 196 |
+| sample-low (win64) | 2 | 50 (30) | 0 / 15 / 28 |
+
+Most constant branches in compiled code are stack-protector checks (they fold once the canary slot is promoted); a decision is revoked when newly resolved code (often a jump table's cases with calls) makes the check stop folding. The unresolved rest in Qt5Core is mostly calls through loaded pointers (vtables, function pointers) and 38 MSVC-style tables whose index travels through non-trivial block arguments. In sample-low the unresolved jumps go through pointer slots that the sample's own loader stub fills with `GetProcAddress` results at run time (not an import table), plus a few AVX stubs in a runtime-library routine.
+
+#### Stack promotion survey (2026-11-28)
+
+`heber-lift --survey --survey-promote=CONV` over gap-free functions; no invalid IR anywhere. Most memory ops are real (heap, objects, globals), so the overall reduction is modest; the point is the frame traffic around the computation.
+
+| binary | convention | functions promoted | memory ops |
+| --- | --- | --- | --- |
+| llc | sysv | about half changed (44819 of 88876) | 5661041 → 5334506 (−5.8%) |
+| Qt5Core.dll | win64 | 9095 of 11847 | 379240 → 336872 (−11.2%) |
+| EADesktop.exe | win64 | 44903 of 64023 | 2818696 → 2717901 (−3.6%) |
+| sample-low | win64 | 223 changed of 404 | 7012 → 6562 (−6.4%) |
+
+Why functions are skipped (EADesktop): a stack address stored to memory (14336; C++ objects on the stack whose address is stored), no promotable slot (3626; leaf code without a frame), untracked rsp arithmetic (661; aligned frames, alloca), a stack address passed in an argument register with no slot below it (496).
+
+Cost: the pass is cheap; canonicalization of the 41-value state IR dominates (about 1 ms per function per round, and the pipeline runs three rounds). EADesktop: 45 s for the first canonicalization, 95 s for the promotion pipeline.
+
+### Findings checked on hardware
+
+The host CPU (x86-64) was used to settle cases where Unicorn (an older QEMU) and the manuals disagree:
+
+- `cmpxchg r32`: on success rAX is untouched and the destination is zero-extended; on failure rAX is zero-extended and the destination is untouched. Unicorn zero-extends both always.
+- `bsf/bsr r32` with a zero source leave the whole 64-bit destination unchanged. Unicorn zero-extends it.
+- `heber-difftest` compares only the low 32 bits of GPRs for those 32-bit forms (`Form::low32`).
+
+### Decisions made this session (check with the user)
+
+- **The `x86` dialect is deferred.** The design asks for one op per instruction form, generated from the spec. For now the spec compiles straight to `mach`/`arith` through `SemBuilder`. The `x86` dialect can be generated from the same `Sem` records once something needs instruction-level IR (VM handler matching in milestone 4).
+- **Zydis is the decoder** (system package), as planned.
+- **Lanes are recovered on `mach`, not in the front end**: XMM state stays i128; the semantics build lane-wise results as `mach.concat` of per-lane trees and `mach-vectorize` turns isomorphic trees into vector ops (decided with the user over lifting XMM as vector types). Milestone 3's MBA work can use the same lane structure.
+- **fs/gs bases are machine state** (two i64 values after the XMM registers), not `mach` ops: they behave like registers (rd/wrfsbase) and difftest compares them.
+- **Atomics have single-threaded semantics** (`lock` is ignored).
+- **DF is assumed clear** for string instructions; `std` is refused rather than modelled.
+- **Environment reads are `mach.opaque`** calls that the embedder answers, not constants: a deobfuscator can still specialise them (e.g. fold cpuid to one CPU) as a separate, explicit pass.
+- **MXCSR is the default**: ldmxcsr is dropped and stmxcsr stores 0x1F80.
+- **The `cfg` dialect is deferred** like the `x86` dialect: resolved edges are `cf.switch`/`cf.cond_br` with a `mach.jump_indirect` default, and the proof is the simplified IR itself (exact folding, or a bounded index over a read-only table). `cfg.unresolved` with candidate sets can come when VM dispatch needs it (milestone 4).
+- **Resolution never guesses**: every learnt fact either comes from exact simplification or only adds switch cases; a wrong or incomplete fact leaves an unresolved edge, never a wrong one.
+- **The ABI pipeline is opt-in** and makes the lifted function implement only the convention's contract (registers outside it are undefined at return). It is the mode for reading and comparing output; plain lifting stays exact for every register.
+- **Stack promotion is opt-in and assumes**: memory below the final rsp is dead after a return; pointer arithmetic does not go from one stack object to a lower one; and, with a calling convention, callees return with rsp + 8, take pointers only from argument registers, read at most `stack-arg-bytes` of stack arguments, and write only their home space (Win64) and below their rsp.
+
+### Known limitations
+
+- Not modelled yet:
+  - AVX/YMM, x87, syscall, crc32, DF=1, MXCSR (rounding mode and status bits; ldmxcsr is dropped, so code that changes the rounding mode is lifted with the default mode).
+  - Jump tables: indirect jumps stay `mach.jump_indirect`.
+- `ret` does not read the return address; `call` assumes the callee returns to the next instruction unless the noreturn analysis says otherwise (`mach.call` returns the full state).
+- Arithmetic NaN payloads follow LLVM, not x86's propagation rules.
+- The cvtt*2si range guard cannot be observed by the JIT difftest: without it LLVM's `fptosi` is poison, but on x86 it lowers to `cvttsd2si`, which returns the indefinite value anyway. It matters once LLVM folds or optimizes.
+- The memory token lowers to an extra i1 argument in LLVM signatures.
+- Block arguments carry the full 41-value state until canonicalization prunes them, which makes canonicalization the most expensive step (about 1 ms per function).
+
+## Next steps
+
+1. Optional milestone-1 leftover: AVX. VEX three-operand forms can reuse the SSE specs with a separate destination and zeroed upper YMM, which needs 256-bit vector registers in the machine state. It is the largest remaining gap on PE binaries, but mostly in runtime-library code.
+2. Milestone 2 leftovers: MSVC tables whose index goes through non-trivial block arguments (value identity across merges); jump tables in functions that still have unresolved callee effects without a convention; the protected samples' runtime import slots (needs evaluating the sample's loader stub). Opaque predicates beyond constant folding need the MBA stack (milestone 3).
+3. Milestone 3 next: make the SiMBA core tree-native (no string round trip) behind the same API; nonlinear MBAs at 64 bits (SiMBA's general route stops at 16 bits); MBAs with constants inside bitwise operations (semi-linear/MSiMBA route); an `mba` dialect if slices need to live in the IR; lanes (vector arith from `mach-vectorize`).
+
+## Open questions to settle with the user
+
+- Translate the Sail models automatically into TableGen specs, or use them only as a reference?
+- ~~Reuse SiMBA or reimplement?~~ Settled: SiMBA is the user's project; it is reused as a library (`SiMBACore`), with the MLIR-specific slicing in Heber.
+- Public or private repo?
+- Is equality saturation fast enough on 300+-node trees?

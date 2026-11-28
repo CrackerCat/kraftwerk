@@ -1,0 +1,38 @@
+# x86-promote-stack: private stack slots become SSA values.
+
+# push rbx; mov rbx, rdi; mov rax, rbx; pop rbx; ret: no memory left, rbx
+# comes back unchanged and rax is rdi.
+# RUN: heber-lift --hex="53 48 89 fb 48 89 d8 5b c3" --promote-stack=none | FileCheck %s --check-prefix=PUSHPOP
+# PUSHPOP-NOT: mach.store
+# PUSHPOP-NOT: mach.load
+# PUSHPOP: return %arg7, %arg1, %arg2, %arg3,
+
+# A store below the final rsp is dead after the return.
+# RUN: heber-lift --hex="48 89 7c 24 f8 c3" --promote-stack=none | FileCheck %s --check-prefix=DEAD
+# DEAD-NOT: mach.store
+
+# An indirect jump may read the slot, so the store stays.
+# RUN: heber-lift --hex="48 89 7c 24 f8 ff e0" --promote-stack=none | FileCheck %s --check-prefix=JUMP
+# JUMP: mach.store %arg7
+# JUMP: mach.jump_indirect
+
+# lea rcx, [rsp-8]; mov [rax], rcx; mov [rsp-8], rdx; mov rax, [rsp-8]; ret:
+# the slot's address escapes, so it stays in memory.
+# RUN: heber-lift --hex="48 8d 4c 24 f8 48 89 08 48 89 54 24 f8 48 8b 44 24 f8 c3" --promote-stack=none | FileCheck %s --check-prefix=ESCAPE
+# ESCAPE: mach.store %arg2
+# ESCAPE: mach.load
+
+# push rbx; call f; pop rbx; ret. Without a convention the call may do
+# anything, so nothing changes.
+# RUN: heber-lift --hex="53 e8 02 00 00 00 5b c3 c3" --promote-stack=none | FileCheck %s --check-prefix=NOCONV
+# NOCONV: mach.call
+# NOCONV: mach.load %{{.*}}#40
+
+# With SysV the callee returns with rsp + 8 and does not write the saved rbx
+# slot: pop rbx gives the entry rbx. The push stays, as the callee may read
+# it as a stack argument.
+# RUN: heber-lift --hex="53 e8 02 00 00 00 5b c3 c3" --promote-stack=sysv | FileCheck %s --check-prefix=SYSV
+# SYSV: mach.store %arg3
+# SYSV: mach.call
+# SYSV-NOT: mach.load
+# SYSV: return %{{[0-9]+}}#0, %{{[0-9]+}}#1, %{{[0-9]+}}#2, %arg3,

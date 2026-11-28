@@ -1,0 +1,755 @@
+//===- PromoteStack.cpp - Private stack slots to SSA values ---------------===//
+//
+// x86-promote-stack turns the private stack frame of a lifted function into
+// SSA values, so locals, spills and push/pop pairs stop being memory.
+//
+// 1. Stack-pointer analysis: every i64 value is classified as "entry rsp +
+//    constant" (SP), unrelated to rsp (NotSP), or derived from rsp in a way
+//    the analysis does not follow (Top). Block arguments meet over their
+//    incoming values, so frame pointers and rsp after push/pop are tracked
+//    across blocks.
+// 2. The frame below the entry rsp is private: nothing outside the function
+//    can name it unless its address escapes. If rsp+c is stored to memory or
+//    (with a calling convention) passed in an argument register, slots from
+//    c up stay in memory: other code can reach that object, and reaching a
+//    lower one through it would be out-of-bounds pointer arithmetic. The
+//    pass gives up on the whole function if a Top value is stored, passed or
+//    used as an address. Values computed from rsp that are only i1 (flags,
+//    comparisons) do not count.
+// 3. Accesses at known offsets are grouped into slots (offset, size). A slot
+//    is promoted if it lies entirely below the entry rsp and overlaps no
+//    other slot of a different shape. Promoted slots are carried like
+//    registers: a block argument per slot and block, the value read at entry
+//    loaded from the entry memory.
+// 4. Stores to promoted slots stay in place only if code outside the
+//    function body can read them before the slot is written again:
+//    - call (with a convention): the callee reads its return address and
+//      stack argument area (`stack-arg-bytes`). It may write the return
+//      address slot and the Win64 home space, which are reloaded after the
+//      call; other argument slots are assumed unchanged (compiled callers
+//      never read their outgoing arguments back). Slots below the call's
+//      rsp are overwritten by the callee's frame and become mach.undef. Without a convention,
+//      functions with calls are left alone.
+//    - return: slots not below the returned rsp (memory below the final
+//      rsp is dead after a return);
+//    - jump_indirect: all slots without a convention; with one, slots at or
+//      above rsp, plus the SysV red zone unless the jump is a tail call
+//      through a fixed address.
+//    Every other store to a promoted slot is removed, so the pass never adds
+//    memory operations apart from reloads after calls. A load of other
+//    memory that repeats an earlier load across stores to promoted slots
+//    reuses it (the stack protector's second canary load).
+//
+// With a convention, the rsp a call returns is also replaced by the call's
+// rsp + 8 (the callee pops its return address and nothing else).
+//
+//===----------------------------------------------------------------------===//
+
+#include "heber/Target/X86/Passes.h"
+
+#include "heber/Dialect/Mach/MachOps.h"
+#include "heber/Target/X86/MachineState.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/Passes.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+
+#include <algorithm>
+#include <map>
+
+using namespace mlir;
+using namespace heber;
+using namespace heber::x86;
+
+std::optional<Convention> heber::x86::parseConvention(StringRef s) {
+  if (s == "none")
+    return Convention::None;
+  if (s == "sysv")
+    return Convention::SysV;
+  if (s == "win64")
+    return Convention::Win64;
+  return std::nullopt;
+}
+
+namespace {
+
+constexpr unsigned kRsp = unsigned(Reg::RSP);
+constexpr unsigned kMemIdx = kNumStateValues - 1;
+
+/// Stack-pointer lattice: Bottom (not yet known) < NotSP, SP(off) < Top.
+struct Lat {
+  enum Kind { Bottom, NotSP, SP, Top } kind = Bottom;
+  int64_t off = 0;
+  static Lat sp(int64_t o) { return {SP, o}; }
+  bool operator==(const Lat &o) const {
+    return kind == o.kind && (kind != SP || off == o.off);
+  }
+};
+
+Lat meet(Lat a, Lat b) {
+  if (a.kind == Lat::Bottom)
+    return b;
+  if (b.kind == Lat::Bottom)
+    return a;
+  if (a == b)
+    return a;
+  return {Lat::Top};
+}
+
+/// A stack slot at [off, off + size) relative to the entry rsp.
+struct Slot {
+  int64_t off;
+  unsigned size;
+  bool promote = true;
+  unsigned index = 0; // among promoted slots
+  int64_t end() const { return off + int64_t(size); }
+};
+
+/// Removes block arguments whose incoming values are all one value V or the
+/// argument itself (a register a loop passes along unchanged), replacing
+/// them by V. The canonicalizer does not handle the self-referencing case.
+void removeTrivialBlockArgs(func::FuncOp fn) {
+  DominanceInfo dom(fn);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (Block &block : fn.getBody()) {
+      if (block.isEntryBlock() || block.hasNoPredecessors())
+        continue;
+      // Incoming operand lists, one per predecessor edge.
+      SmallVector<std::pair<BranchOpInterface, unsigned>> edges;
+      SmallVector<SmallVector<Value>> incoming;
+      bool simple = true;
+      for (auto pit = block.pred_begin(); pit != block.pred_end(); ++pit) {
+        auto br = dyn_cast<BranchOpInterface>((*pit)->getTerminator());
+        if (!br) {
+          simple = false;
+          break;
+        }
+        SuccessorOperands so = br.getSuccessorOperands(pit.getSuccessorIndex());
+        if (so.getProducedOperandCount() != 0) {
+          simple = false;
+          break;
+        }
+        edges.push_back({br, pit.getSuccessorIndex()});
+        incoming.emplace_back(so.getForwardedOperands().begin(),
+                              so.getForwardedOperands().end());
+      }
+      if (!simple)
+        continue;
+      llvm::BitVector drop(block.getNumArguments());
+      for (unsigned i = 0, e = block.getNumArguments(); i < e; ++i) {
+        BlockArgument arg = block.getArgument(i);
+        Value common;
+        bool trivial = true;
+        for (auto &in : incoming) {
+          Value v = in[i];
+          if (v == arg)
+            continue;
+          if (common && v != common) {
+            trivial = false;
+            break;
+          }
+          common = v;
+        }
+        if (!trivial || !common || !dom.dominates(common, &block.front()))
+          continue;
+        arg.replaceAllUsesWith(common);
+        drop.set(i);
+      }
+      if (drop.none())
+        continue;
+      // Rebuild each edge's operands once (cond_br re-creates its segment
+      // sizes attribute on every edit).
+      // Re-read the operands: replacing an argument may have changed them.
+      for (auto &edge : edges) {
+        SuccessorOperands so = edge.first.getSuccessorOperands(edge.second);
+        SmallVector<Value> keep;
+        OperandRange cur = so.getForwardedOperands();
+        for (unsigned i = 0; i < cur.size(); ++i)
+          if (!drop[i])
+            keep.push_back(cur[i]);
+        so.getMutableForwardedOperands().assign(keep);
+      }
+      block.eraseArguments(drop);
+      changed = true;
+    }
+  }
+}
+
+class Promoter {
+public:
+  Promoter(func::FuncOp fn, const PromoteStackOptions &opts)
+      : fn(fn), opts(opts) {}
+
+  /// Returns the number of promoted slots (0 if nothing was done).
+  unsigned run() {
+    if (fn.isExternal() || fn.getNumArguments() != kNumStateValues ||
+        !isa<mach::MemType>(fn.getArgument(kMemIdx).getType()))
+      return 0;
+    unsigned n = runImpl();
+    if (opts.onResult)
+      opts.onResult(fn.getSymName(), n ? "promoted" : reason, n);
+    return n;
+  }
+
+private:
+  const char *reason = "no promotable slot";
+  const char *escaped = nullptr;
+  int64_t escapeFloor = INT64_MAX;
+
+  unsigned runImpl() {
+    removeTrivialBlockArgs(fn);
+    bool hasCall = false;
+    fn.walk([&](mach::CallOp) { hasCall = true; });
+    if (hasCall && opts.convention == Convention::None) {
+      reason = "call without a convention";
+      return 0;
+    }
+    if (opts.convention != Convention::None)
+      balanceCalls();
+    analyze();
+    if (!collectSlots())
+      return 0;
+    promoted.clear();
+    for (auto &[key, s] : slots)
+      if (s.promote) {
+        s.index = promoted.size();
+        promoted.push_back(&s);
+      }
+    if (promoted.empty()) {
+      if (escaped)
+        reason = escaped;
+      return 0;
+    }
+    rewrite();
+    return promoted.size();
+  }
+
+  func::FuncOp fn;
+  const PromoteStackOptions &opts;
+  DenseMap<Value, Lat> lat;
+  std::map<std::pair<int64_t, unsigned>, Slot> slots;
+  SmallVector<Slot *> promoted;
+
+  Value entryRsp() { return fn.getArgument(kRsp); }
+
+  static Value memOperand(Operation *op) {
+    for (Value v : op->getOperands())
+      if (isa<mach::MemType>(v.getType()))
+        return v;
+    return {};
+  }
+  static unsigned memOperandIndex(Operation *op) {
+    for (OpOperand &o : op->getOpOperands())
+      if (isa<mach::MemType>(o.get().getType()))
+        return o.getOperandNumber();
+    llvm_unreachable("no memory operand");
+  }
+
+  /// With a convention, a call returns with rsp = rsp at the call + 8.
+  void balanceCalls() {
+    fn.walk([&](mach::CallOp call) {
+      Value res = call.getResult(kRsp);
+      if (res.use_empty())
+        return;
+      OpBuilder b(call->getContext());
+      b.setInsertionPointAfter(call);
+      Value eight = arith::ConstantIntOp::create(b, call.getLoc(), 8, 64);
+      Value sp = arith::AddIOp::create(b, call.getLoc(),
+                                       call.getArgs()[kRsp], eight);
+      res.replaceAllUsesWith(sp);
+    });
+  }
+
+  Lat get(Value v) {
+    auto it = lat.find(v);
+    if (it != lat.end())
+      return it->second;
+    if (auto arg = dyn_cast<BlockArgument>(v))
+      if (arg.getOwner()->isEntryBlock())
+        return arg.getArgNumber() == kRsp ? Lat::sp(0) : Lat{Lat::NotSP};
+    return {};
+  }
+
+  Lat transfer(Operation *op, Value result) {
+    auto constOf = [](Value v) -> std::optional<int64_t> {
+      APInt c;
+      if (matchPattern(v, m_ConstantInt(&c)) && c.getBitWidth() <= 64)
+        return c.getSExtValue();
+      return std::nullopt;
+    };
+    bool isI1 = result.getType().isInteger(1);
+    if (isa<arith::AddIOp, arith::SubIOp>(op)) {
+      Lat a = get(op->getOperand(0)), b = get(op->getOperand(1));
+      if (a.kind == Lat::Bottom || b.kind == Lat::Bottom)
+        return {};
+      bool sub = isa<arith::SubIOp>(op);
+      if (a.kind == Lat::SP)
+        if (auto k = constOf(op->getOperand(1)))
+          return Lat::sp(sub ? a.off - *k : a.off + *k);
+      if (!sub && b.kind == Lat::SP)
+        if (auto k = constOf(op->getOperand(0)))
+          return Lat::sp(b.off + *k);
+    }
+    // Loads read memory; a stored SP value makes the pass give up.
+    if (isa<mach::LoadOp, mach::CallOp, mach::OpaqueOp>(op))
+      return {Lat::NotSP};
+    bool tainted = false, pending = false;
+    for (Value o : op->getOperands()) {
+      Lat l = get(o);
+      tainted |= l.kind == Lat::SP || l.kind == Lat::Top;
+      pending |= l.kind == Lat::Bottom;
+    }
+    if (tainted)
+      return isI1 ? Lat{Lat::NotSP} : Lat{Lat::Top};
+    if (pending)
+      return {};
+    return {Lat::NotSP};
+  }
+
+  void analyze() {
+    bool changed = true;
+    for (unsigned iter = 0; changed && iter < 1000; ++iter) {
+      changed = false;
+      auto update = [&](Value v, Lat l) {
+        auto [it, inserted] = lat.try_emplace(v, l);
+        if (!inserted && it->second == l)
+          return;
+        it->second = l;
+        changed = true;
+      };
+      for (Block &block : fn.getBody()) {
+        if (!block.isEntryBlock()) {
+          SmallVector<OperandRange> incoming;
+          bool unknown = false;
+          for (auto pit = block.pred_begin(); pit != block.pred_end(); ++pit) {
+            auto br = dyn_cast<BranchOpInterface>((*pit)->getTerminator());
+            if (!br) {
+              unknown = true;
+              break;
+            }
+            SuccessorOperands so =
+                br.getSuccessorOperands(pit.getSuccessorIndex());
+            if (so.getProducedOperandCount() != 0) {
+              unknown = true;
+              break;
+            }
+            incoming.push_back(so.getForwardedOperands());
+          }
+          for (BlockArgument arg : block.getArguments()) {
+            Lat l;
+            if (unknown)
+              l = {Lat::Top};
+            else
+              for (OperandRange &in : incoming)
+                l = meet(l, get(in[arg.getArgNumber()]));
+            update(arg, l);
+          }
+        }
+        for (Operation &op : block)
+          for (Value r : op.getResults())
+            update(r, transfer(&op, r));
+      }
+    }
+  }
+
+  /// Collects the slots and checks that the frame does not escape.
+  bool collectSlots() {
+    bool ok = true;
+    auto fail = [&](const char *why) {
+      if (ok)
+        reason = why;
+      ok = false;
+    };
+    auto argRegs = [&]() -> SmallVector<unsigned> {
+      if (opts.convention == Convention::SysV)
+        return {unsigned(Reg::RDI), unsigned(Reg::RSI), unsigned(Reg::RDX),
+                unsigned(Reg::RCX), unsigned(Reg::R8),  unsigned(Reg::R9)};
+      return {unsigned(Reg::RCX), unsigned(Reg::RDX), unsigned(Reg::R8),
+              unsigned(Reg::R9)};
+    }();
+    // An escaped address rsp+c lets other code reach the object at c and
+    // above (reaching a lower object through it would be out-of-bounds
+    // pointer arithmetic), so slots from c up are left in memory.
+    auto escape = [&](Lat l, const char *why) {
+      if (l.kind == Lat::SP) {
+        escapeFloor = std::min(escapeFloor, l.off);
+        escaped = why;
+      } else if (l.kind != Lat::NotSP) {
+        fail(why);
+      }
+    };
+    auto access = [&](Value addr, Type t) {
+      Lat l = get(addr);
+      if (l.kind == Lat::Top || l.kind == Lat::Bottom) {
+        fail("access through an untracked stack address");
+        return;
+      }
+      if (l.kind != Lat::SP)
+        return;
+      unsigned size = t.getIntOrFloatBitWidth() / 8;
+      slots.try_emplace({l.off, size}, Slot{l.off, size});
+    };
+    fn.walk([&](Operation *op) {
+      if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+        access(ld.getAddr(), ld.getType());
+      } else if (auto st = dyn_cast<mach::StoreOp>(op)) {
+        escape(get(st.getValue()), "stack address stored to memory");
+        access(st.getAddr(), st.getValue().getType());
+      } else if (auto call = dyn_cast<mach::CallOp>(op)) {
+        if (get(call.getArgs()[kRsp]).kind != Lat::SP)
+          fail("rsp unknown at a call");
+        for (unsigned r : argRegs)
+          escape(get(call.getArgs()[r]), "stack address passed to a call");
+      }
+    });
+    if (!ok)
+      return false;
+    // Slots must lie below the entry rsp and not partially overlap others.
+    // Slots are sorted by offset, so each one only needs checking against
+    // the following slots that start before it ends.
+    for (auto it = slots.begin(); it != slots.end(); ++it) {
+      Slot &a = it->second;
+      if (a.end() > 0 || a.end() > escapeFloor)
+        a.promote = false;
+      for (auto jt = std::next(it); jt != slots.end(); ++jt) {
+        Slot &b = jt->second;
+        if (b.off >= a.end())
+          break;
+        a.promote = b.promote = false;
+      }
+    }
+    return true;
+  }
+
+  Slot *promotedSlot(Value addr, Type t) {
+    Lat l = get(addr);
+    if (l.kind != Lat::SP)
+      return nullptr;
+    auto it = slots.find({l.off, t.getIntOrFloatBitWidth() / 8});
+    if (it == slots.end() || !it->second.promote)
+      return nullptr;
+    return &it->second;
+  }
+
+  Value slotAddr(OpBuilder &b, Location loc, const Slot &s) {
+    Value c = arith::ConstantIntOp::create(b, loc, s.off, 64);
+    return arith::AddIOp::create(b, loc, entryRsp(), c);
+  }
+  Type slotType(const Slot &s) {
+    return IntegerType::get(fn.getContext(), s.size * 8);
+  }
+
+  int64_t argArea() const {
+    return 8 + (opts.convention == Convention::Win64 ? 32 : 0) +
+           int64_t(opts.stackArgBytes);
+  }
+
+  /// How an op that hands control to other code sees promoted slots.
+  enum class Seen { No, Reads, ReadsWrites, Clobbers };
+  Seen seenBy(Operation &op, const Slot &s) {
+    if (auto call = dyn_cast<mach::CallOp>(op)) {
+      // The callee reads its return address and stack arguments; it may
+      // write the return address slot and the Win64 home space (compiled
+      // callers never read their outgoing argument area after a call). Its
+      // own frame overwrites everything below.
+      int64_t sp = get(call.getArgs()[kRsp]).off;
+      if (s.end() <= sp)
+        return Seen::Clobbers;
+      int64_t home = opts.convention == Convention::Win64 ? 32 : 0;
+      if (s.off < sp + 8 + home)
+        return Seen::ReadsWrites;
+      return s.off < sp + argArea() ? Seen::Reads : Seen::No;
+    }
+    if (auto jmp = dyn_cast<mach::JumpIndirectOp>(op)) {
+      // Without a convention the target may read anything. With one it is
+      // a tail call or code of this function, which sees the live stack
+      // (and on SysV the 128-byte red zone below it). A jump to a constant
+      // address or through a pointer at a fixed address (PLT/GOT, import
+      // thunks) is a tail call, so the red zone is dead; jump tables have
+      // an index.
+      Lat l = get(jmp.getState()[kRsp]);
+      if (opts.convention == Convention::None || l.kind != Lat::SP)
+        return Seen::Reads;
+      Value t = jmp.getTarget();
+      auto ld = t.getDefiningOp<mach::LoadOp>();
+      bool tailCall = matchPattern(t, m_Constant()) ||
+                      (ld && matchPattern(ld.getAddr(), m_Constant()));
+      int64_t redZone =
+          opts.convention == Convention::SysV && !tailCall ? 128 : 0;
+      return s.end() > l.off - redZone ? Seen::Reads : Seen::No;
+    }
+    if (auto ret = dyn_cast<func::ReturnOp>(op)) {
+      // Memory below the returned rsp is dead.
+      Lat l = get(ret.getOperand(kRsp));
+      return l.kind != Lat::SP || s.end() > l.off ? Seen::Reads : Seen::No;
+    }
+    return Seen::No;
+  }
+
+  /// Backward dataflow: a store to a promoted slot is kept only if some op
+  /// that hands control elsewhere can read it before the slot is stored
+  /// again (or overwritten by a callee's frame).
+  DenseSet<Operation *> neededStores() {
+    unsigned n = promoted.size();
+    DenseMap<Block *, llvm::BitVector> in;
+    for (Block &b : fn.getBody())
+      in[&b] = llvm::BitVector(n);
+    DenseSet<Operation *> needed;
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (Block &b : llvm::reverse(fn.getBody())) {
+        llvm::BitVector live(n);
+        for (Block *succ : b.getSuccessors())
+          live |= in[succ];
+        for (Operation &op : llvm::reverse(b)) {
+          if (auto st = dyn_cast<mach::StoreOp>(op)) {
+            if (Slot *s = promotedSlot(st.getAddr(), st.getValue().getType())) {
+              if (live[s->index])
+                needed.insert(&op);
+              live.reset(s->index);
+            }
+            continue;
+          }
+          if (!isa<mach::CallOp, mach::JumpIndirectOp, func::ReturnOp>(op))
+            continue;
+          for (Slot *s : promoted)
+            switch (seenBy(op, *s)) {
+            case Seen::No:
+              break;
+            case Seen::Clobbers:
+              live.reset(s->index);
+              break;
+            case Seen::Reads:
+            case Seen::ReadsWrites:
+              live.set(s->index);
+              break;
+            }
+        }
+        if (live != in[&b]) {
+          in[&b] = live;
+          changed = true;
+        }
+      }
+    }
+    return needed;
+  }
+
+  /// The memory state `mem` is equal to, ignoring stores to promoted slots:
+  /// follows such stores and block arguments whose incoming states all
+  /// reduce to the same state.
+  Value peelMem(Value mem, DenseMap<Value, Value> &memo) {
+    auto it = memo.find(mem);
+    if (it != memo.end())
+      return it->second ? it->second : mem; // null: in progress (a cycle)
+    memo[mem] = Value();
+    Value result = mem;
+    if (auto st = mem.getDefiningOp<mach::StoreOp>()) {
+      if (promotedSlot(st.getAddr(), st.getValue().getType()))
+        result = peelMem(st.getMem(), memo);
+    } else if (auto arg = dyn_cast<BlockArgument>(mem)) {
+      Block *block = arg.getOwner();
+      Value common;
+      bool ok = !block->isEntryBlock() && !block->hasNoPredecessors();
+      for (auto pit = block->pred_begin(); ok && pit != block->pred_end();
+           ++pit) {
+        auto br = dyn_cast<BranchOpInterface>((*pit)->getTerminator());
+        Value in = br ? br.getSuccessorOperands(pit.getSuccessorIndex())
+                            [arg.getArgNumber()]
+                      : Value();
+        if (!in) {
+          ok = false;
+          break;
+        }
+        Value p = peelMem(in, memo);
+        if (p == mem) // the block's own back edge
+          continue;
+        if (common && p != common)
+          ok = false;
+        common = p;
+      }
+      if (ok && common)
+        result = common;
+    }
+    memo[mem] = result;
+    return result;
+  }
+
+  /// A load not from a promoted slot cannot see stores to promoted slots
+  /// (they are private and do not overlap other accesses). If an identical
+  /// load reads a memory state that is equal up to such stores and
+  /// dominates it, reuse that load.
+  void forwardLoadsPastSlotStores() {
+    DominanceInfo dom(fn);
+    DenseMap<Value, Value> memo;
+    SmallVector<mach::LoadOp> loads;
+    fn.walk([&](mach::LoadOp ld) { loads.push_back(ld); });
+    for (mach::LoadOp ld : loads) {
+      if (promotedSlot(ld.getAddr(), ld.getType()))
+        continue;
+      Value mem = peelMem(ld.getMem(), memo);
+      for (Operation *user : ld.getAddr().getUsers()) {
+        auto other = dyn_cast<mach::LoadOp>(user);
+        if (other && other != ld && other.getAddr() == ld.getAddr() &&
+            other.getType() == ld.getType() &&
+            dom.properlyDominates(other.getOperation(), ld) &&
+            peelMem(other.getMem(), memo) == mem) {
+          ld.getResult().replaceAllUsesWith(other.getResult());
+          ld.erase();
+          break;
+        }
+      }
+    }
+  }
+
+  void rewrite() {
+    forwardLoadsPastSlotStores();
+    DenseSet<Operation *> keep = neededStores();
+    // Block arguments for the slots in every non-entry block.
+    for (Block &block : fn.getBody())
+      if (!block.isEntryBlock())
+        for (Slot *s : promoted)
+          block.addArgument(slotType(*s), fn.getLoc());
+
+    for (Block &block : fn.getBody()) {
+      SmallVector<Value> cur(promoted.size());
+      if (block.isEntryBlock()) {
+        OpBuilder b = OpBuilder::atBlockBegin(&block);
+        for (Slot *s : promoted)
+          cur[s->index] = mach::LoadOp::create(
+              b, fn.getLoc(), slotType(*s), fn.getArgument(kMemIdx),
+              slotAddr(b, fn.getLoc(), *s));
+      } else {
+        unsigned base = block.getNumArguments() - promoted.size();
+        for (Slot *s : promoted)
+          cur[s->index] = block.getArgument(base + s->index);
+      }
+
+      for (Operation &op : llvm::make_early_inc_range(block)) {
+        if (auto ld = dyn_cast<mach::LoadOp>(op)) {
+          if (Slot *s = promotedSlot(ld.getAddr(), ld.getType())) {
+            ld.getResult().replaceAllUsesWith(cur[s->index]);
+            ld.erase();
+          }
+        } else if (auto st = dyn_cast<mach::StoreOp>(op)) {
+          if (Slot *s = promotedSlot(st.getAddr(), st.getValue().getType())) {
+            cur[s->index] = st.getValue();
+            if (!keep.contains(&op)) {
+              st.getResult().replaceAllUsesWith(st.getMem());
+              st.erase();
+            }
+          }
+        } else if (auto call = dyn_cast<mach::CallOp>(op)) {
+          OpBuilder b(fn.getContext());
+          b.setInsertionPointAfter(call);
+          Value mem = call.getResults().back();
+          for (Slot *s : promoted)
+            switch (seenBy(op, *s)) {
+            case Seen::ReadsWrites:
+              cur[s->index] = mach::LoadOp::create(
+                  b, call.getLoc(), slotType(*s), mem,
+                  slotAddr(b, call.getLoc(), *s));
+              break;
+            case Seen::Clobbers:
+              cur[s->index] =
+                  mach::UndefOp::create(b, call.getLoc(), slotType(*s));
+              break;
+            default:
+              break;
+            }
+        } else if (auto br = dyn_cast<BranchOpInterface>(op)) {
+          for (unsigned i = 0, e = op.getNumSuccessors(); i < e; ++i)
+            br.getSuccessorOperands(i).append(cur);
+        }
+      }
+    }
+  }
+};
+
+struct PromoteStackPass
+    : PassWrapper<PromoteStackPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PromoteStackPass)
+
+  PromoteStackPass() = default;
+  PromoteStackPass(const PromoteStackPass &other)
+      : PassWrapper(other), onResult(other.onResult) {}
+  explicit PromoteStackPass(const PromoteStackOptions &o) {
+    convention = o.convention == Convention::SysV    ? "sysv"
+                 : o.convention == Convention::Win64 ? "win64"
+                                                     : "none";
+    stackArgBytes = o.stackArgBytes;
+    onResult = o.onResult;
+  }
+
+  std::function<void(StringRef, StringRef, unsigned)> onResult;
+
+  StringRef getArgument() const override { return "x86-promote-stack"; }
+  StringRef getDescription() const override {
+    return "Promote the private stack frame of lifted x86 functions to SSA";
+  }
+  void getDependentDialects(DialectRegistry &r) const override {
+    r.insert<arith::ArithDialect, mach::MachDialect>();
+  }
+
+  Option<std::string> convention{
+      *this, "convention",
+      llvm::cl::desc("assumption about calls: none, sysv or win64"),
+      llvm::cl::init("none")};
+  Option<unsigned> stackArgBytes{
+      *this, "stack-arg-bytes",
+      llvm::cl::desc("stack argument bytes a callee may access"),
+      llvm::cl::init(64)};
+
+  void runOnOperation() override {
+    auto conv = parseConvention(convention);
+    if (!conv) {
+      getOperation().emitError("unknown convention '") << convention << "'";
+      return signalPassFailure();
+    }
+    PromoteStackOptions o{*conv, stackArgBytes, onResult};
+    Promoter(getOperation(), o).run();
+  }
+};
+
+} // namespace
+
+std::unique_ptr<Pass>
+heber::x86::createPromoteStackPass(const PromoteStackOptions &options) {
+  return std::make_unique<PromoteStackPass>(options);
+}
+
+void heber::x86::addPromoteStackPipeline(OpPassManager &pm,
+                                         const PromoteStackOptions &options) {
+  for (int round = 0; round < 2; ++round) {
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+    pm.addNestedPass<func::FuncOp>(createPromoteStackPass(options));
+  }
+  pm.addPass(createCanonicalizerPass());
+  pm.addPass(createCSEPass());
+}
+
+void heber::x86::addAbiPipeline(OpPassManager &pm,
+                                const PromoteStackOptions &options) {
+  pm.addPass(createCanonicalizerPass());
+  pm.addPass(createCSEPass());
+  pm.addNestedPass<func::FuncOp>(createPruneStatePass(options.convention));
+  addPromoteStackPipeline(pm, options);
+}
+
+void heber::x86::registerX86Passes() {
+  PassRegistration<PromoteStackPass>();
+  registerPruneStatePass();
+}

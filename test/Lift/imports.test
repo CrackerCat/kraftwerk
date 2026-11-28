@@ -1,0 +1,8 @@
+# Calls and jumps through an import slot carry the import's name: ELF GOT
+# slots (JUMP_SLOT/GLOB_DAT relocations) here, PE import address tables in
+# the same way ("dll!name").
+# RUN: clang -O2 -fPIC -fno-plt -shared -nostdlib %S/../Inputs/import.c -o %t.so
+# RUN: heber-lift %t.so --func=greet | FileCheck %s --check-prefix=CALL
+# CALL: mach.call {{.*}}heber.import = "puts"
+# RUN: heber-lift %t.so --func=tail | FileCheck %s --check-prefix=TAIL
+# TAIL: mach.jump_indirect {{.*}}heber.import = "puts"

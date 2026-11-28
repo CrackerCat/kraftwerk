@@ -1,0 +1,29 @@
+# rep string instructions become a loop over rcx: the instruction's block
+# tests rcx, a body block runs one iteration and decrements rcx.
+# RUN: heber-lift -O --hex="f3 a4 c3" | FileCheck %s --check-prefix=REP
+# REP: ^bb1(%{{[0-9]+}}: i64, %[[RCX:[0-9]+]]: i64,
+# REP: %[[DONE:.*]] = arith.cmpi eq, %[[RCX]], %c0_i64
+# REP: cf.cond_br %[[DONE]], ^bb3({{.*}}), ^bb2(
+# REP: ^bb2(
+# REP: mach.load {{.*}} : i8
+# REP: mach.store {{.*}} : i8
+# REP: %[[DEC:.*]] = arith.subi %{{.*}}, %c1_i64
+# REP: cf.br ^bb1(%{{.*}}, %[[DEC]],
+# REP: ^bb3(
+
+# repne scasb also leaves the loop when ZF is set.
+# RUN: heber-lift -O --hex="f2 ae c3" | FileCheck %s --check-prefix=REPNE
+# REPNE: %[[EQ:.*]] = arith.cmpi eq, %{{.*}}, %{{.*}} : i8
+# REPNE: %[[Z:.*]] = arith.cmpi eq, %{{.*}}, %c0_i64 : i64
+# REPNE: %[[EXIT:.*]] = arith.ori %[[Z]], %[[EQ]] : i1
+# REPNE: cf.cond_br %[[EXIT]], ^bb3
+
+# DF is assumed clear: std has no semantics, cld is a no-op.
+# RUN: not heber-lift --hex="fd a4 c3" 2>&1 | FileCheck %s --check-prefix=STD
+# STD: no semantics for 'std'
+
+# String instructions with 32-bit addresses or fs/gs overrides are refused.
+# RUN: not heber-lift --hex="67 a4 c3" 2>&1 | FileCheck %s --check-prefix=A32
+# A32: string instruction with 32-bit addresses
+# RUN: not heber-lift --hex="64 a4 c3" 2>&1 | FileCheck %s --check-prefix=SEG
+# SEG: string instruction with a segment override

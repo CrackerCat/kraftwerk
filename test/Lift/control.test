@@ -1,0 +1,14 @@
+# Loop: dec rdi; jnz -5 (back to the dec); then an indirect jmp rax.
+#   1000: 48 ff cf    dec rdi
+#   1003: 75 fb       jnz 1000
+#   1005: ff e0       jmp rax
+# RUN: heber-lift --hex="48 ff cf 75 fb ff e0" -O | FileCheck %s
+
+# CHECK: cf.br ^[[LOOP:bb[0-9]+]](
+# CHECK: ^[[LOOP]](
+# jnz after dec: taken while rdi != 1 (before the decrement).
+# CHECK-DAG: %[[N:.*]] = arith.subi %[[RDI:[0-9]+]], %{{.*}} : i64
+# CHECK-DAG: %[[NZ:.*]] = arith.cmpi ne, %[[RDI]], %{{.*}} : i64
+# CHECK: cf.cond_br %[[NZ]], ^[[LOOP]]({{.*}}%[[N]]{{.*}}), ^[[EXIT:bb[0-9]+]](
+# CHECK: ^[[EXIT]](
+# CHECK: mach.jump_indirect

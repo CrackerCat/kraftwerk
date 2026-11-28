@@ -1,0 +1,327 @@
+#include "heber/Support/BinaryImage.h"
+
+#include "llvm/Object/COFF.h"
+#include "llvm/Object/ELFObjectFile.h"
+#include "llvm/Object/MachO.h"
+#include "llvm/Object/ObjectFile.h"
+
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Endian.h"
+#include "llvm/Support/MemoryBuffer.h"
+
+#include <cstring>
+
+#include <algorithm>
+
+using namespace llvm;
+using namespace llvm::object;
+
+namespace heber {
+
+static void addSection(BinaryImage::Segment &seg, const SectionRef &sec) {
+  seg.addr = sec.getAddress();
+  seg.executable = sec.isText();
+  seg.writable = sec.isData() || sec.isBSS();
+  seg.bytes.assign(sec.getSize(), 0);
+  if (!sec.isBSS() && !sec.isVirtual())
+    if (auto contents = sec.getContents())
+      std::copy(contents->begin(), contents->end(), seg.bytes.begin());
+}
+
+/// A copy of the PE file `in` with every data directory whose range does
+/// not fit in SizeOfImage cleared, or null if nothing needed clearing.
+static std::unique_ptr<MemoryBuffer> sanitizePE(const MemoryBuffer &in) {
+  StringRef d = in.getBuffer();
+  auto rd16 = [&](size_t o) { return support::endian::read16le(d.data() + o); };
+  auto rd32 = [&](size_t o) { return support::endian::read32le(d.data() + o); };
+  if (d.size() < 0x40 || !d.starts_with("MZ"))
+    return nullptr;
+  size_t pe = rd32(0x3c);
+  if (pe + 24 + 112 > d.size() || d.substr(pe, 4) != StringRef("PE\0\0", 4))
+    return nullptr;
+  size_t opt = pe + 24;
+  bool plus = rd16(opt) == COFF::PE32Header::PE32_PLUS;
+  size_t numOff = opt + (plus ? 108 : 92);
+  if (numOff + 4 > d.size())
+    return nullptr;
+  uint32_t sizeOfImage = rd32(opt + 56);
+  uint32_t num = std::min<uint32_t>(rd32(numOff), 16);
+  auto out = WritableMemoryBuffer::getNewUninitMemBuffer(d.size(),
+                                                         in.getBufferIdentifier());
+  std::memcpy(out->getBufferStart(), d.data(), d.size());
+  bool changed = false;
+  for (uint32_t i = 0; i < num; ++i) {
+    size_t e = numOff + 4 + 8 * i;
+    if (e + 8 > d.size())
+      break;
+    uint64_t rva = rd32(e), size = rd32(e + 4);
+    // The security directory holds a file offset, not an RVA.
+    if (i == COFF::CERTIFICATE_TABLE || rva + size <= sizeOfImage)
+      continue;
+    std::memset(out->getBufferStart() + e, 0, 8);
+    changed = true;
+  }
+  if (!changed)
+    return nullptr;
+  return out;
+}
+
+/// PE function starts: exports and the x64 exception directory (.pdata).
+/// Chained unwind entries describe split-off parts of a function (cold code,
+/// funclets), not entries, and are skipped.
+void BinaryImage::addPEFunctions(BinaryImage &img, const COFFObjectFile &coff) {
+  uint64_t base = coff.getImageBase();
+  for (const ExportDirectoryEntryRef &e : coff.export_directories()) {
+    bool fwd = false;
+    uint32_t rva = 0;
+    StringRef name;
+    if (errorToBool(e.isForwarder(fwd)) || fwd ||
+        errorToBool(e.getExportRVA(rva)) || rva == 0)
+      continue;
+    if (!errorToBool(e.getSymbolName(name)) && !name.empty() &&
+        img.symbols.try_emplace(name, base + rva).second)
+      img.byAddr.push_back({base + rva, name.str()});
+    img.funcs.push_back(base + rva);
+  }
+  const data_directory *dir = coff.getDataDirectory(COFF::EXCEPTION_TABLE);
+  if (!dir || dir->Size == 0 || coff.getMachine() != COFF::IMAGE_FILE_MACHINE_AMD64)
+    return;
+  auto read32 = [&](uint64_t addr) -> std::optional<uint32_t> {
+    ArrayRef<uint8_t> b = img.bytesAt(addr);
+    if (b.size() < 4)
+      return std::nullopt;
+    return support::endian::read32le(b.data());
+  };
+  for (uint32_t off = 0; off + 12 <= dir->Size; off += 12) {
+    uint64_t ent = base + dir->RelativeVirtualAddress + off;
+    auto begin = read32(ent), unwind = read32(ent + 8);
+    if (!begin || !unwind || *begin == 0)
+      continue;
+    // UNWIND_INFO byte 0: version (3 bits), flags (5 bits).
+    ArrayRef<uint8_t> ui = img.bytesAt(base + (*unwind & ~1u));
+    if (!ui.empty() && ((ui[0] >> 3) & 0x4 /*UNW_FLAG_CHAININFO*/))
+      continue;
+    img.funcs.push_back(base + *begin);
+  }
+}
+
+Expected<BinaryImage> BinaryImage::load(StringRef path) {
+  auto buf = MemoryBuffer::getFile(path, /*IsText=*/false,
+                                   /*RequiresNullTerminator=*/false);
+  if (!buf)
+    return errorCodeToError(buf.getError());
+  std::unique_ptr<MemoryBuffer> data = std::move(*buf);
+  auto parsed = ObjectFile::createObjectFile(data->getMemBufferRef());
+  if (!parsed) {
+    // Some PE files carry data directories that point outside the image
+    // (protectors do this on purpose), which LLVM rejects. Retry with those
+    // directories cleared; the loader does not use them.
+    std::unique_ptr<MemoryBuffer> fixed = sanitizePE(*data);
+    if (!fixed)
+      return parsed.takeError();
+    consumeError(parsed.takeError());
+    data = std::move(fixed);
+    parsed = ObjectFile::createObjectFile(data->getMemBufferRef());
+    if (!parsed)
+      return parsed.takeError();
+  }
+  std::unique_ptr<ObjectFile> owning = std::move(*parsed);
+  ObjectFile *obj = owning.get();
+
+  BinaryImage img;
+  switch (obj->getArch()) {
+  case Triple::x86_64: img.archKind = Arch::X86_64; break;
+  case Triple::aarch64: img.archKind = Arch::AArch64; break;
+  default: img.archKind = Arch::Unknown; break;
+  }
+
+  // Sections give precise contents and are present in all three formats.
+  // Only allocated sections with an address are mapped.
+  for (const SectionRef &sec : obj->sections()) {
+    if (sec.getAddress() == 0 || sec.getSize() == 0)
+      continue;
+    if (auto *elf = dyn_cast<ELFObjectFileBase>(obj)) {
+      (void)elf;
+      if (!(ELFSectionRef(sec).getFlags() & ELF::SHF_ALLOC))
+        continue;
+    }
+    Segment seg;
+    addSection(seg, sec);
+    if (isa<ELFObjectFileBase>(obj)) {
+      uint64_t flags = ELFSectionRef(sec).getFlags();
+      seg.executable = flags & ELF::SHF_EXECINSTR;
+      seg.writable = flags & ELF::SHF_WRITE;
+    }
+    if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
+      // PE: map the whole virtual size (zero-filled past the raw data) and
+      // take permissions from the memory flags; packers and protectors put
+      // code in sections without IMAGE_SCN_CNT_CODE.
+      const coff_section *cs = coff->getCOFFSection(sec);
+      uint32_t ch = cs->Characteristics;
+      seg.executable = ch & COFF::IMAGE_SCN_MEM_EXECUTE;
+      seg.writable = ch & COFF::IMAGE_SCN_MEM_WRITE;
+      if (cs->VirtualSize > seg.bytes.size())
+        seg.bytes.resize(cs->VirtualSize, 0);
+    }
+    img.segs.push_back(std::move(seg));
+  }
+  std::sort(img.segs.begin(), img.segs.end(),
+            [](const Segment &a, const Segment &b) { return a.addr < b.addr; });
+
+  auto addSymbol = [&](const SymbolRef &sym) {
+    auto name = sym.getName();
+    auto addr = sym.getAddress();
+    auto type = sym.getType();
+    if (!name || !addr || !type || name->empty() || *addr == 0) {
+      consumeError(name.takeError());
+      consumeError(addr.takeError());
+      consumeError(type.takeError());
+      return;
+    }
+    if (img.symbols.try_emplace(*name, *addr).second)
+      img.byAddr.push_back({*addr, name->str()});
+    if (*type == SymbolRef::ST_Function)
+      img.funcs.push_back(*addr);
+  };
+  for (const SymbolRef &sym : obj->symbols())
+    addSymbol(sym);
+  if (auto *elf = dyn_cast<ELFObjectFileBase>(obj))
+    for (const SymbolRef &sym : elf->getDynamicSymbolIterators())
+      addSymbol(sym);
+  if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
+    addPEFunctions(img, *coff);
+    // Import address table slots.
+    for (const ImportDirectoryEntryRef &dir : coff->import_directories()) {
+      StringRef dll;
+      uint32_t iat = 0;
+      if (errorToBool(dir.getName(dll)) ||
+          errorToBool(dir.getImportAddressTableRVA(iat)))
+        continue;
+      uint64_t slot = coff->getImageBase() + iat;
+      for (const ImportedSymbolRef &sym : dir.imported_symbols()) {
+        StringRef name;
+        std::string n;
+        if (!errorToBool(sym.getSymbolName(name)) && !name.empty()) {
+          n = (dll + "!" + name).str();
+        } else {
+          uint16_t ord = 0;
+          (void)errorToBool(sym.getOrdinal(ord));
+          n = (dll + "!#" + Twine(ord)).str();
+        }
+        img.imports[slot] = n;
+        slot += coff->getBytesInAddress();
+      }
+    }
+  }
+  if (isa<ELFObjectFileBase>(obj)) {
+    // GOT slots written by the dynamic linker (JUMP_SLOT, GLOB_DAT).
+    for (const SectionRef &sec : obj->sections())
+      for (const RelocationRef &r : sec.relocations()) {
+        uint64_t type = r.getType();
+        if (type != ELF::R_X86_64_JUMP_SLOT && type != ELF::R_X86_64_GLOB_DAT)
+          continue;
+        auto sym = r.getSymbol();
+        if (sym == obj->symbol_end())
+          continue;
+        auto name = sym->getName();
+        if (!name) {
+          consumeError(name.takeError());
+          continue;
+        }
+        img.imports[r.getOffset()] = name->str();
+      }
+  }
+  std::sort(img.byAddr.begin(), img.byAddr.end());
+  llvm::erase_if(img.funcs, [&](uint64_t a) { return !img.isExecutable(a); });
+  llvm::sort(img.funcs);
+  img.funcs.erase(std::unique(img.funcs.begin(), img.funcs.end()),
+                  img.funcs.end());
+
+  if (auto *elf = dyn_cast<ELFObjectFileBase>(obj)) {
+    if (auto start = elf->getStartAddress())
+      img.entry = *start;
+    else
+      consumeError(start.takeError());
+  }
+  else if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
+    if (const auto *pe = coff->getPE32PlusHeader())
+      img.entry = coff->getImageBase() + pe->AddressOfEntryPoint;
+    if (img.entry && img.isExecutable(img.entry)) {
+      img.funcs.push_back(img.entry);
+      llvm::sort(img.funcs);
+      img.funcs.erase(std::unique(img.funcs.begin(), img.funcs.end()),
+                      img.funcs.end());
+    }
+  }
+  return img;
+}
+
+BinaryImage BinaryImage::fromBytes(uint64_t addr, std::vector<uint8_t> bytes,
+                                   Arch arch) {
+  BinaryImage img;
+  img.archKind = arch;
+  Segment seg;
+  seg.addr = addr;
+  seg.bytes = std::move(bytes);
+  seg.executable = true;
+  seg.writable = true;
+  img.segs.push_back(std::move(seg));
+  img.entry = addr;
+  return img;
+}
+
+const BinaryImage::Segment *BinaryImage::segmentFor(uint64_t addr) const {
+  auto it = std::upper_bound(
+      segs.begin(), segs.end(), addr,
+      [](uint64_t a, const Segment &s) { return a < s.addr; });
+  if (it == segs.begin())
+    return nullptr;
+  --it;
+  if (addr >= it->addr + it->bytes.size())
+    return nullptr;
+  return &*it;
+}
+
+ArrayRef<uint8_t> BinaryImage::bytesAt(uint64_t addr) const {
+  const Segment *s = segmentFor(addr);
+  if (!s)
+    return {};
+  return ArrayRef<uint8_t>(s->bytes).drop_front(addr - s->addr);
+}
+
+std::optional<std::string> BinaryImage::importAt(uint64_t addr) const {
+  auto it = imports.find(addr);
+  if (it == imports.end())
+    return std::nullopt;
+  return it->second;
+}
+
+ArrayRef<uint8_t> BinaryImage::readOnlyBytes(uint64_t addr,
+                                             size_t size) const {
+  const Segment *s = segmentFor(addr);
+  if (!s || s->writable || addr - s->addr + size > s->bytes.size())
+    return {};
+  return ArrayRef<uint8_t>(s->bytes).slice(addr - s->addr, size);
+}
+
+bool BinaryImage::isExecutable(uint64_t addr) const {
+  const Segment *s = segmentFor(addr);
+  return s && s->executable;
+}
+
+std::optional<uint64_t> BinaryImage::symbolAddress(StringRef name) const {
+  auto it = symbols.find(name);
+  if (it == symbols.end())
+    return std::nullopt;
+  return it->second;
+}
+
+std::optional<std::string> BinaryImage::symbolAt(uint64_t addr) const {
+  auto it = std::lower_bound(byAddr.begin(), byAddr.end(),
+                             std::make_pair(addr, std::string()));
+  if (it != byAddr.end() && it->first == addr)
+    return it->second;
+  return std::nullopt;
+}
+
+} // namespace heber

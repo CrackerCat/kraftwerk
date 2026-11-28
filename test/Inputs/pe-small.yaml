@@ -1,0 +1,50 @@
+# A minimal x86-64 PE image: code in an executable section without
+# IMAGE_SCN_CNT_CODE, an exception directory with two function entries and
+# one chained (split-off) entry.
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 0x1000
+  ImageBase:       0x140000000
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  ExceptionTable:
+    RelativeVirtualAddress: 0x2000
+    Size:            36
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE ]
+sections:
+  # 0x1000: call 0x1010; ret
+  # 0x1010: cpuid; call 0x1030; ret
+  # 0x1020: ret (chained part, not a function start)
+  # 0x1030: rdtsc; ret (found only through the call)
+  - Name:            .code
+    Characteristics: [ IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x1000
+    VirtualSize:     0x33
+    SectionData:     E80B000000C3CCCCCCCCCCCCCCCCCCCC0FA2E819000000C3CCCCCCCCCCCCCCCCC3CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC0F31C3
+  - Name:            .pdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x2000
+    VirtualSize:     36
+    SectionData:     '001000000610000000300000101000001810000004300000201000002110000008300000'
+  # UNWIND_INFO version 1; the third has UNW_FLAG_CHAININFO (0x21).
+  - Name:            .xdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x3000
+    VirtualSize:     12
+    SectionData:     '010000000100000021000000'
+symbols:
+...

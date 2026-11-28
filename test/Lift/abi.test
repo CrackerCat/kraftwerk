@@ -1,0 +1,53 @@
+# --abi=sysv|win64: stack promotion plus pruning of the state a calling
+# convention makes dead (x86-prune-state).
+
+# call f; mov rax, rbx; ret: rbx is callee-saved, so rax is the entry rbx;
+# flags and scratch registers are undefined at the return.
+# RUN: heber-lift --hex="e8 04 00 00 00 48 89 d8 c3 c3" --abi=sysv | FileCheck %s --check-prefix=FWD
+# FWD: %[[U:[0-9]+]] = mach.undef : i64
+# FWD: mach.call
+# FWD: return %arg3, %[[U]], %{{[0-9]+}}#2, %arg3,
+
+# Compiled SysV functions: only the registers the convention defines at
+# return are compared (the difftest has its own copy of the convention).
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fstack-protector-all %S/../Inputs/more.c -o %t.more
+# RUN: heber-difftest %t.more --trials=50 --abi=sysv \
+# RUN:   --func=guarded:ptr,any --func=dot:ptr,ptr,small,nan64 \
+# RUN:   --func=scale_sum:ptr,small,nan32 --func=to_int --func=to_long \
+# RUN:   --func=from_long --func=narrow --func=fless --func=fmin2 \
+# RUN:   --func=clz32 --func=ctz64 --func=log2_floor --func=fetch_add:ptr \
+# RUN:   --func=cas:ptr --func=sum_bytes:ptr,small \
+# RUN:   --func=copy_bytes:ptr,ptr,small --func=find_byte:ptr,any,small \
+# RUN:   | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-17: PASS
+
+# clz32 reduces to the computation: no memory access, no canary check.
+# RUN: heber-lift %t.more --func=clz32 --abi=sysv | FileCheck %s --check-prefix=CLZ
+# CLZ-NOT: mach.load
+# CLZ-NOT: mach.store
+# CLZ-NOT: mach.call
+# CLZ: math.ctlz
+# CLZ: return
+
+# Microsoft x64 (ms_abi): arguments in rcx/rdx/r8/r9 and above the home
+# space, callee-saved xmm6-15, a stack-protected buffer.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fstack-protector-all %S/../Inputs/msabi.c -o %t.ms
+# RUN: heber-difftest %t.ms --trials=50 --abi=win64 --func=ms_sum6 \
+# RUN:   --func=ms_poly:ptr,small,nan64 --func=ms_guarded:ptr,any \
+# RUN:   | FileCheck %s --check-prefix=MS
+# MS-NOT: FAIL
+# MS-COUNT-3: PASS
+
+# ms_sum6 saves and restores xmm6-15 around nothing; all of it goes away and
+# only the two stack arguments are read.
+# RUN: heber-lift %t.ms --func=ms_sum6 --abi=win64 | FileCheck %s --check-prefix=SUM6
+# SUM6-COUNT-2: mach.load
+# SUM6-NOT: mach.load
+# SUM6-NOT: mach.store
+
+# guarded's pmaddwd weights come from .rodata (read-only) and are folded;
+# only the two loads of the input buffer remain.
+# RUN: heber-lift %t.more --func=guarded --abi=sysv | FileCheck %s --check-prefix=ROD
+# ROD-COUNT-2: mach.load %arg40[%{{[a-z0-9]+}}] : i128
+# ROD-NOT: mach.load
