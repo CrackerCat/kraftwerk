@@ -299,6 +299,21 @@ struct SimplifyMBAPass
         prove.prove = true;
         r = simba::simplify(e, prove);
       }
+      // SiMBA's general route works up to 16 bits. For wider slices,
+      // simplify at 16 bits and keep the candidate only if it is proven
+      // equal at the full width.
+      if (r.status != simba::Status::Simplified && t.getWidth() > 16) {
+        simba::ExprBuilder narrow(16);
+        simba::Result r16 = simba::simplify(narrow.import(e));
+        if (r16.status == simba::Status::Simplified) {
+          simba::Expr wide = conv.b.import(r16.expr);
+          if (simba::proveEquivalent(e, wide)) {
+            r.status = simba::Status::Simplified;
+            r.guarantee = simba::Guarantee::Proven;
+            r.expr = wide;
+          }
+        }
+      }
       bool exact = r.guarantee == simba::Guarantee::Construction ||
                    r.guarantee == simba::Guarantee::Proven;
       if (r.status != simba::Status::Simplified ||

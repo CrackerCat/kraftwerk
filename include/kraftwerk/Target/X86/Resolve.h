@@ -18,6 +18,10 @@ struct ResolveOptions {
   unsigned maxIterations = 256;
   /// Largest jump table (entries) that is enumerated.
   unsigned maxTableEntries = 4096;
+  /// Tables whose index has no bound in sight are scanned from index 0
+  /// while entries point at code within this distance of the jump.
+  unsigned maxScannedEntries = 512;
+  uint64_t scanDistance = 0x10000;
   /// Stack promotion during resolution (computed targets often go through
   /// the stack); with a convention also state pruning.
   PromoteStackOptions stack;

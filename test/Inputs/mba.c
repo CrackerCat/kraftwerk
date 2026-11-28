@@ -57,3 +57,24 @@ int mba_xor32(int x, int y) {
           : "=r"(r) : "r"(x), "r"(y) : "rax", "rcx");
   return r;
 }
+
+// x * y as (x & y) * (x | y) + (x & ~y) * (~x & y) (nonlinear).
+long mba_mul(long x, long y) {
+  long r;
+  __asm__("mov %1, %%rax\n\t"
+          "and %2, %%rax\n\t"
+          "mov %1, %%rcx\n\t"
+          "or %2, %%rcx\n\t"
+          "imul %%rcx, %%rax\n\t"
+          "mov %2, %%rcx\n\t"
+          "not %%rcx\n\t"
+          "and %1, %%rcx\n\t"
+          "mov %1, %%rdx\n\t"
+          "not %%rdx\n\t"
+          "and %2, %%rdx\n\t"
+          "imul %%rdx, %%rcx\n\t"
+          "add %%rcx, %%rax\n\t"
+          "mov %%rax, %0"
+          : "=r"(r) : "r"(x), "r"(y) : "rax", "rcx", "rdx");
+  return r;
+}

@@ -3,9 +3,10 @@
 # to the plain operation under --abi --mba, and still matches Unicorn.
 # RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/mba.c -o %t
 # RUN: kraftwerk-difftest %t --abi=sysv --mba --trials=100 --func=mba_add \
-# RUN:   --func=mba_sub --func=mba_nested --func=mba_xor32 | FileCheck %s
+# RUN:   --func=mba_sub --func=mba_nested --func=mba_xor32 --func=mba_mul \
+# RUN:   | FileCheck %s
 # CHECK-NOT: FAIL
-# CHECK-COUNT-4: PASS
+# CHECK-COUNT-5: PASS
 
 # rdi = x, rsi = y, rdx = z.
 # RUN: kraftwerk-lift %t --func=mba_add --abi=sysv --mba | FileCheck %s --check-prefix=ADD
@@ -20,3 +21,9 @@
 # RUN: kraftwerk-lift %t --func=mba_xor32 --abi=sysv --mba | FileCheck %s --check-prefix=XOR
 # XOR-NOT: arith.subi
 # XOR: arith.xori %{{.*}}, %{{.*}} : i32
+# RUN: kraftwerk-lift %t --func=mba_mul --abi=sysv --mba | FileCheck %s --check-prefix=MUL
+# rax is the product; rdx keeps ~x & y (the asm leaves it there, and rdx is
+# a SysV return register).
+# MUL-NOT: arith.ori
+# MUL: %[[R:[0-9]+]] = arith.muli %arg7, %arg6 : i64
+# MUL: return %[[R]],

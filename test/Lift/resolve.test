@@ -34,3 +34,14 @@
 # RUN:   --func=opaque --func=dense | FileCheck %s --check-prefix=DIFF
 # DIFF-NOT: FAIL
 # DIFF-COUNT-3: PASS
+
+# A computed goto through a constant label table (bounded by `& 3`), and the
+# same without a bound: the table is scanned while entries point at code
+# near the jump, which finds the four labels.
+# RUN: kraftwerk-difftest %t --resolve --trials=50 --func=computed_goto | FileCheck %s --check-prefix=CGOTO
+# CGOTO: PASS computed_goto (50 trials)
+# RUN: kraftwerk-lift %t --func=computed_goto_unbounded --resolve -O | FileCheck %s --check-prefix=SCAN
+# SCAN: cf.switch
+# SCAN-NEXT: default:
+# SCAN-COUNT-4: : ^bb{{[0-9]+}}(
+# SCAN-NEXT: ]

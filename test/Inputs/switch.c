@@ -56,3 +56,34 @@ int opaque(int x) {
       : "rax", "rcx", "cc", "memory");
   return r;
 }
+
+// A computed goto through a constant label table: no bound check in sight,
+// so the resolver scans the table.
+int computed_goto(int i) {
+  static void *const labels[] = {&&l0, &&l1, &&l2, &&l3};
+  int r = 1;
+  goto *labels[i & 3];
+l0:
+  return r + 10;
+l1:
+  return r * 7;
+l2:
+  return r - 30;
+l3:
+  return r << 5;
+}
+
+// The same without the mask: the index is not bounded anywhere.
+int computed_goto_unbounded(long i) {
+  static void *const labels[] = {&&l0, &&l1, &&l2, &&l3};
+  int r = 2;
+  goto *labels[i];
+l0:
+  return r + 10;
+l1:
+  return r * 7;
+l2:
+  return r - 30;
+l3:
+  return r << 5;
+}

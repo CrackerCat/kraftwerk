@@ -46,3 +46,25 @@ func.func @plain(%x: i64, %y: i64) -> i64 {
   %b = arith.ori %a, %x : i64
   return %b : i64
 }
+
+// -----
+
+// Nonlinear at 64 bits: (x & y) * (x | y) + (x & ~y) * (~x & y) == x * y.
+// SiMBA's general route runs at 16 bits; the candidate is proven at 64 bits
+// (exact algebra over conjunctions of the variables).
+// CHECK-LABEL: @nonlinear64
+// CHECK-NEXT: %[[R:.*]] = arith.muli %arg0, %arg1 : i64
+// CHECK-NEXT: return %[[R]]
+func.func @nonlinear64(%x: i64, %y: i64) -> i64 {
+  %and = arith.andi %x, %y : i64
+  %or = arith.ori %x, %y : i64
+  %p = arith.muli %and, %or : i64
+  %m1 = arith.constant -1 : i64
+  %ny = arith.xori %y, %m1 : i64
+  %nx = arith.xori %x, %m1 : i64
+  %q1 = arith.andi %x, %ny : i64
+  %q2 = arith.andi %nx, %y : i64
+  %q = arith.muli %q1, %q2 : i64
+  %r = arith.addi %p, %q : i64
+  return %r : i64
+}

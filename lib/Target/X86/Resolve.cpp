@@ -84,11 +84,63 @@ llvm::CmpInst::Predicate toLLVM(arith::CmpIPredicate p) {
   llvm_unreachable("predicate");
 }
 
+/// The single constant `v` has on every path: a constant, or block
+/// arguments/selects through which only that constant flows (a register
+/// holding the image base across loops).
+std::optional<int64_t> uniqueConstant(Value v) {
+  if (auto k = constOf(v))
+    return k;
+  std::optional<int64_t> found;
+  llvm::DenseSet<Value> seen;
+  SmallVector<Value> work{v};
+  while (!work.empty()) {
+    Value x = work.pop_back_val();
+    if (auto k = constOf(x)) {
+      if (found && *found != *k)
+        return std::nullopt;
+      found = k;
+      continue;
+    }
+    if (!seen.insert(x).second)
+      continue;
+    if (seen.size() > 20000)
+      return std::nullopt;
+    if (auto sel = x.getDefiningOp<arith::SelectOp>()) {
+      work.push_back(sel.getTrueValue());
+      work.push_back(sel.getFalseValue());
+      continue;
+    }
+    auto arg = dyn_cast<BlockArgument>(x);
+    if (!arg || arg.getOwner()->isEntryBlock())
+      return std::nullopt;
+    Block *blk = arg.getOwner();
+    for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+      auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+      if (!br)
+        return std::nullopt;
+      Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                     [arg.getArgNumber()];
+      if (!in)
+        return std::nullopt;
+      work.push_back(in);
+    }
+  }
+  return found;
+}
+
+/// addr = C + sum(scale * value) for the affine parts of an address.
+struct Affine {
+  int64_t c = 0;
+  SmallVector<std::pair<Value, int64_t>> terms;
+};
+bool decompose(Value v, int64_t scale, Affine &out, unsigned depth = 0);
+
 /// Unsigned ranges of integer values, refined by the conditions of the
 /// branch edges that lead to the point of use.
 class RangeAnalysis {
 public:
-  explicit RangeAnalysis(func::FuncOp fn) : dom(fn) {}
+  RangeAnalysis(func::FuncOp fn, const BinaryImage &image)
+      : dom(fn), image(image) {}
 
   ConstantRange rangeAt(Value v, Block *at, unsigned depth = 0) {
     unsigned w = v.getType().getIntOrFloatBitWidth();
@@ -100,6 +152,7 @@ public:
 
 private:
   DominanceInfo dom;
+  const BinaryImage &image;
   llvm::DenseSet<Value> active; // block arguments being evaluated
 
   /// Conditions on the single-predecessor edges from `at` up the chain.
@@ -199,6 +252,19 @@ private:
       return sub(e.getIn()).signExtend(w);
     if (auto t = dyn_cast<arith::TruncIOp>(op))
       return sub(t.getIn()).truncate(w);
+    // A load from a read-only table at a bounded index: the values there
+    // (two-level jump tables index a byte table first).
+    if (auto ld = dyn_cast<mach::LoadOp>(op))
+      return tableLoadRange(ld, at, depth, w);
+    // A value inserted into zero (xor edx, edx; seta dl).
+    if (auto ins = dyn_cast<mach::InsertOp>(op)) {
+      APInt d;
+      if (matchPattern(ins.getDest(), m_ConstantInt(&d)) && d.isZero())
+        return sub(ins.getValue())
+            .zeroExtend(w)
+            .shl(ConstantRange(APInt(w, ins.getOffset())));
+      return full;
+    }
     if (auto s = dyn_cast<mach::SliceOp>(op)) {
       ConstantRange in = sub(s.getInput());
       if (s.getOffset() == 0)
@@ -223,18 +289,38 @@ private:
       return sub(a.getLhs()).umin(sub(a.getRhs()));
     return full;
   }
+
+  ConstantRange tableLoadRange(mach::LoadOp ld, Block *at, unsigned depth,
+                               unsigned w) {
+    auto full = ConstantRange::getFull(w);
+    Affine a;
+    if (!decompose(ld.getAddr(), 1, a) || a.terms.size() != 1 ||
+        a.terms[0].second <= 0)
+      return full;
+    ConstantRange r = rangeAt(a.terms[0].first, at, depth + 1);
+    if (r.isFullSet() || r.isWrappedSet() || r.isEmptySet() ||
+        (r.getUnsignedMax() - r.getUnsignedMin()).ugt(4096))
+      return full;
+    ConstantRange out = ConstantRange::getEmpty(w);
+    for (uint64_t i = r.getUnsignedMin().getZExtValue();
+         i <= r.getUnsignedMax().getZExtValue(); ++i) {
+      ArrayRef<uint8_t> bytes = image.readOnlyBytes(
+          uint64_t(a.c) + i * uint64_t(a.terms[0].second), w / 8);
+      if (bytes.empty())
+        return full;
+      APInt v(w, 0);
+      for (unsigned b = 0; b < w / 8; ++b)
+        v.insertBits(APInt(8, bytes[b]), 8 * b);
+      out = out.unionWith(ConstantRange(v));
+    }
+    return out;
+  }
 };
 
-/// addr = C + sum(scale * value) for the affine parts of an address.
-struct Affine {
-  int64_t c = 0;
-  SmallVector<std::pair<Value, int64_t>> terms;
-};
-
-bool decompose(Value v, int64_t scale, Affine &out, unsigned depth = 0) {
+bool decompose(Value v, int64_t scale, Affine &out, unsigned depth) {
   if (depth > 16)
     return false;
-  if (auto k = constOf(v)) {
+  if (auto k = uniqueConstant(v)) {
     out.c += scale * *k;
     return true;
   }
@@ -264,7 +350,7 @@ public:
 
   /// Targets of `target` (the operand of a jump_indirect), or empty.
   std::vector<uint64_t> targetsOf(Value target, Block *at, RangeAnalysis &ra,
-                                  bool &isTable) {
+                                  bool &isTable, uint64_t jumpAddr = 0) {
     isTable = false;
     if (auto k = constOf(target)) {
       if (image.isExecutable(uint64_t(*k)))
@@ -290,10 +376,10 @@ public:
     Value entry = target;
     bool sext = false;
     if (auto add = target.getDefiningOp<arith::AddIOp>()) {
-      if (auto k = constOf(add.getRhs())) {
+      if (auto k = uniqueConstant(add.getRhs())) {
         base = *k;
         entry = add.getLhs();
-      } else if (auto k2 = constOf(add.getLhs())) {
+      } else if (auto k2 = uniqueConstant(add.getLhs())) {
         base = *k2;
         entry = add.getRhs();
       }
@@ -316,26 +402,48 @@ public:
     auto [idx, scale] = a.terms[0];
     if (scale <= 0)
       return {};
-    ConstantRange r = ra.rangeAt(idx, at);
-    if (r.isFullSet() || r.isWrappedSet() || r.isEmptySet())
-      return {};
-    APInt lo = r.getUnsignedMin(), hi = r.getUnsignedMax();
-    if ((hi - lo).ugt(opts.maxTableEntries))
-      return {};
-    std::vector<uint64_t> out;
-    for (uint64_t i = lo.getZExtValue(); i <= hi.getZExtValue(); ++i) {
-      uint64_t at = uint64_t(a.c) + i * uint64_t(scale);
-      ArrayRef<uint8_t> bytes = image.readOnlyBytes(at, ew / 8);
+    auto tableEntry = [&](uint64_t i) -> std::optional<uint64_t> {
+      uint64_t addr = uint64_t(a.c) + i * uint64_t(scale);
+      ArrayRef<uint8_t> bytes = image.readOnlyBytes(addr, ew / 8);
       if (bytes.empty())
-        return {}; // not a constant table
+        return std::nullopt;
       uint64_t e = 0;
       for (unsigned j = 0; j < ew / 8; ++j)
         e |= uint64_t(bytes[j]) << (8 * j);
       if (ew == 32)
         e = sext ? uint64_t(int64_t(int32_t(e))) : uint64_t(uint32_t(e));
-      uint64_t t = uint64_t(base) + e;
-      if (image.isExecutable(t) && !llvm::is_contained(out, t))
-        out.push_back(t);
+      return uint64_t(base) + e;
+    };
+    ConstantRange r = ra.rangeAt(idx, at);
+    std::vector<uint64_t> out;
+    bool bounded = !r.isFullSet() && !r.isWrappedSet() && !r.isEmptySet() &&
+                   !(r.getUnsignedMax() - r.getUnsignedMin())
+                        .ugt(opts.maxTableEntries);
+    if (bounded) {
+      uint64_t lo = r.getUnsignedMin().getZExtValue();
+      uint64_t hi = r.getUnsignedMax().getZExtValue();
+      for (uint64_t i = lo; i <= hi; ++i) {
+        auto t = tableEntry(i);
+        if (!t)
+          return {}; // not a constant table
+        if (image.isExecutable(*t) && !llvm::is_contained(out, *t))
+          out.push_back(*t);
+      }
+    } else {
+      // No bound in sight (often checked by the caller). Cases are only
+      // "if target == X go to X", so any set is correct: take entries from
+      // index 0 while they point at code near the jump.
+      uint64_t jmp = jumpAddr;
+      for (uint64_t i = 0; i < opts.maxScannedEntries; ++i) {
+        auto t = tableEntry(i);
+        if (!t || !image.isExecutable(*t) ||
+            (*t > jmp ? *t - jmp : jmp - *t) > opts.scanDistance)
+          break;
+        if (!llvm::is_contained(out, *t))
+          out.push_back(*t);
+      }
+      if (out.empty())
+        return {};
     }
     isTable = true;
     return out;
@@ -502,7 +610,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
 
     bool changed = false;
     llvm::DenseSet<Block *> live = reachable(*fn);
-    RangeAnalysis ra(*fn);
+    RangeAnalysis ra(*fn, image);
     for (Block *blk : live) {
       Operation *term = blk->getTerminator();
       auto at = addrOf(term->getLoc());
@@ -541,7 +649,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         continue;
       bool isTable = false;
       std::vector<uint64_t> targets =
-          resolver.targetsOf(jmp.getTarget(), blk, ra, isTable);
+          resolver.targetsOf(jmp.getTarget(), blk, ra, isTable, *at);
       if (targets.empty())
         continue;
       auto &known = opts.indirectTargets[*at];
