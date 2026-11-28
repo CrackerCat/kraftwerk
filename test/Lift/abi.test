@@ -49,5 +49,5 @@
 # guarded's pmaddwd weights come from .rodata (read-only) and are folded;
 # only the two loads of the input buffer remain.
 # RUN: kraftwerk-lift %t.more --func=guarded --abi=sysv | FileCheck %s --check-prefix=ROD
-# ROD-COUNT-2: mach.load %arg40[%{{[a-z0-9]+}}] : i128
+# ROD-COUNT-2: mach.load %arg56[%{{[a-z0-9]+}}] : i128
 # ROD-NOT: mach.load

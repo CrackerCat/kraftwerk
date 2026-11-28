@@ -24,7 +24,7 @@
 # zero on disk is not folded into the call target).
 # RUN: kraftwerk-lift %t.exe --func=0x140002040 -O | FileCheck %s --check-prefix=STATIC
 # STATIC-NOT: kraftwerk.import
-# STATIC: %[[T:[0-9]+]] = mach.load %arg40[%c5368723456_i64] : i64
+# STATIC: %[[T:[0-9]+]] = mach.load %arg56[%c5368723456_i64] : i64
 # STATIC: mach.call %[[T]](
 
 # An explicit stop address.

@@ -29,6 +29,7 @@ SmallVector<Value> MachineState::flatten() const {
   out.append(flags.begin(), flags.end());
   out.append(xmm.begin(), xmm.end());
   out.append(seg.begin(), seg.end());
+  out.append(ymmh.begin(), ymmh.end());
   out.push_back(mem);
   return out;
 }
@@ -45,6 +46,8 @@ MachineState MachineState::fromRange(ValueRange values) {
     v = values[i++];
   for (auto &v : s.seg)
     v = values[i++];
+  for (auto &v : s.ymmh)
+    v = values[i++];
   s.mem = values[i];
   return s;
 }
@@ -55,6 +58,7 @@ SmallVector<Type> MachineState::types(MLIRContext *ctx) {
   out.append(kNumFlags, IntegerType::get(ctx, 1));
   out.append(kNumXMMs, IntegerType::get(ctx, 128));
   out.append(kNumSegs, IntegerType::get(ctx, 64));
+  out.append(kNumYMMHs, IntegerType::get(ctx, 128));
   out.push_back(mach::MemType::get(ctx));
   return out;
 }

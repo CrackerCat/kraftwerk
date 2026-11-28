@@ -3,7 +3,10 @@
 // The lifted function signature and every block's arguments are the full
 // machine state in this order:
 //   16 GPRs (i64), 6 status flags (i1), 16 XMM registers (i128),
-//   the fs and gs segment bases (i64), memory.
+//   the fs and gs segment bases (i64), the upper halves of the 16 YMM
+//   registers (i128), memory.
+// Legacy SSE instructions leave the upper halves alone; VEX instructions
+// zero them (128-bit forms) or write them (256-bit forms).
 // The C struct `kraftwerk_x86_state` (lifted test wrappers) uses the same order.
 //
 //===----------------------------------------------------------------------===//
@@ -29,8 +32,15 @@ constexpr unsigned kNumGPRs = 16;
 constexpr unsigned kNumFlags = 6; // order of mach::FlagKind
 constexpr unsigned kNumXMMs = 16;
 constexpr unsigned kNumSegs = 2;  // fs base, gs base
+constexpr unsigned kNumYMMHs = 16; // ymm bits 128..255
 constexpr unsigned kNumStateValues =
-    kNumGPRs + kNumFlags + kNumXMMs + kNumSegs + 1;
+    kNumGPRs + kNumFlags + kNumXMMs + kNumSegs + kNumYMMHs + 1;
+/// Positions in the flattened state.
+constexpr unsigned kFlagIdx0 = kNumGPRs;
+constexpr unsigned kXmmIdx0 = kFlagIdx0 + kNumFlags;
+constexpr unsigned kSegIdx0 = kXmmIdx0 + kNumXMMs;
+constexpr unsigned kYmmhIdx0 = kSegIdx0 + kNumSegs;
+constexpr unsigned kMemIdx = kYmmhIdx0 + kNumYMMHs;
 
 /// x86 condition codes, named as in the Jcc/SETcc/CMOVcc mnemonics.
 enum class CondCode {
@@ -47,6 +57,7 @@ struct MachineState {
   std::array<mlir::Value, kNumFlags> flags;
   std::array<mlir::Value, kNumXMMs> xmm;
   std::array<mlir::Value, kNumSegs> seg; // fs base, gs base
+  std::array<mlir::Value, kNumYMMHs> ymmh; // ymm bits 128..255
   mlir::Value mem;
 
   llvm::SmallVector<mlir::Value> flatten() const;
@@ -62,7 +73,11 @@ struct StateLayout {
   static constexpr unsigned seg(unsigned i) {
     return 144 + 16 * kNumXMMs + 8 * i;
   }
-  static constexpr unsigned size = 144 + 16 * kNumXMMs + 8 * kNumSegs;
+  static constexpr unsigned ymmh(unsigned i) {
+    return 144 + 16 * kNumXMMs + 8 * kNumSegs + 16 * i;
+  }
+  static constexpr unsigned size =
+      144 + 16 * kNumXMMs + 8 * kNumSegs + 16 * kNumYMMHs;
 };
 
 } // namespace kraftwerk::x86

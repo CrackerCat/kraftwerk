@@ -1,11 +1,12 @@
-//===- kraftwerk-difftest.cpp - Lifted code vs. Unicorn ------------------------===//
+//===- kraftwerk-difftest.cpp - Lifted code vs. Unicorn or the host CPU ---===//
 //
 //   kraftwerk-difftest BINARY --func=NAME[:ARGKINDS] ... [--trials=N]
 //   kraftwerk-difftest --forms [--filter=MNEMONIC] [--trials=N]
 //
 // --forms encodes every instruction form in the built-in table (random
 // registers, immediates and memory operands) followed by `ret`, and tests
-// each one the same way, including the flags the instruction defines.
+// each one the same way, including the flags the instruction defines. VEX
+// forms are derived from the legacy SSE forms.
 //
 // Lifts each function (with its state wrapper), lowers it to LLVM and JITs
 // it, then runs it and the original bytes under Unicorn from the same random
@@ -20,6 +21,10 @@
 // Lifted code accesses memory at its real addresses, so the image segments,
 // stack and scratch buffer are mapped at the same addresses in this process
 // and in Unicorn.
+//
+// The reference is Unicorn, except with --reference=host and for VEX forms
+// (Unicorn's QEMU does not execute AVX): then the original bytes run on this
+// CPU through a trampoline that loads and saves the whole register state.
 //
 //===----------------------------------------------------------------------===//
 
@@ -60,6 +65,7 @@
 #include <cstring>
 #include <csetjmp>
 #include <random>
+#include <signal.h>
 #include <sys/mman.h>
 
 using namespace llvm;
@@ -94,6 +100,11 @@ static cl::opt<unsigned long long> emulateStopAt(
 static cl::opt<unsigned> showSkips(
     "show-skips", cl::init(0),
     cl::desc("print why the first N skipped trials were skipped"));
+static cl::opt<std::string> reference(
+    "reference", cl::init("unicorn"),
+    cl::desc("what the lifted code is compared with: unicorn, or host (run "
+             "the original bytes on this CPU; no Windows environment, call "
+             "bridge or loader emulation). VEX forms always use host"));
 static cl::opt<bool> bridgeCalls(
     "bridge-calls",
     cl::desc("run callees of the tested function in Unicorn (on the same "
@@ -137,8 +148,10 @@ struct alignas(16) State {
   uint8_t pad[16 - kNumFlags];
   uint8_t xmm[kNumXMMs][16];
   uint64_t seg[kNumSegs];
+  uint8_t ymmh[kNumYMMHs][16]; // ymm bits 128..255
 };
 static_assert(sizeof(State) == StateLayout::size, "layout mismatch");
+static_assert(offsetof(State, ymmh) == StateLayout::ymmh(0), "layout");
 static_assert(offsetof(State, xmm) == StateLayout::xmm(0), "layout");
 static_assert(offsetof(State, seg) == StateLayout::seg(0), "layout");
 const int kUcSeg[kNumSegs] = {UC_X86_REG_FS_BASE, UC_X86_REG_GS_BASE};
@@ -196,6 +209,180 @@ extern "C" void kraftwerkCallState(uint64_t target, uint8_t *state);
 extern "C" void kraftwerkCallOut() {
   errs() << "lifted code called out of the function\n";
   std::abort();
+}
+
+//===--- Host reference ----------------------------------------------------===//
+//
+// kraftwerk_host_enter(HostState *, entry) loads the state into the CPU and
+// jumps to `entry` with the state's rsp. The return address slot holds
+// kReturnAddr as in the other runs; a page mapped there jumps to
+// kraftwerk_host_exit, which saves the state and returns to the caller.
+
+struct HostState {
+  uint64_t gpr[kNumGPRs]; // 0
+  uint64_t rflags;        // 128
+  uint32_t mxcsr;         // 136
+  uint32_t pad;
+  uint8_t ymm[16][32];    // 144
+};
+static_assert(offsetof(HostState, rflags) == 128 &&
+                  offsetof(HostState, mxcsr) == 136 &&
+                  offsetof(HostState, ymm) == 144,
+              "the trampoline hard-codes these offsets");
+
+extern "C" void kraftwerk_host_enter(HostState *, uint64_t entry);
+extern "C" void kraftwerk_host_exit();
+
+#define KW_YMM_LOAD(i) "vmovdqu ymm" #i ", [rdi + 144 + 32*" #i "]\n"
+#define KW_YMM_SAVE(i) "vmovdqu [rdi + 144 + 32*" #i "], ymm" #i "\n"
+asm(R"(
+.intel_syntax noprefix
+.text
+.p2align 4
+.globl kraftwerk_host_enter
+kraftwerk_host_enter:
+  push rbx
+  push rbp
+  push r12
+  push r13
+  push r14
+  push r15
+  mov [rip + kw_host_rsp], rsp
+  mov [rip + kw_host_state], rdi
+  mov [rip + kw_host_entry], rsi
+)" KW_YMM_LOAD(0) KW_YMM_LOAD(1) KW_YMM_LOAD(2) KW_YMM_LOAD(3)
+    KW_YMM_LOAD(4) KW_YMM_LOAD(5) KW_YMM_LOAD(6) KW_YMM_LOAD(7)
+    KW_YMM_LOAD(8) KW_YMM_LOAD(9) KW_YMM_LOAD(10) KW_YMM_LOAD(11)
+    KW_YMM_LOAD(12) KW_YMM_LOAD(13) KW_YMM_LOAD(14) KW_YMM_LOAD(15) R"(
+  ldmxcsr [rdi + 136]
+  push qword ptr [rdi + 128]
+  popfq
+  mov rax, [rdi + 0]
+  mov rcx, [rdi + 8]
+  mov rdx, [rdi + 16]
+  mov rbx, [rdi + 24]
+  mov rbp, [rdi + 40]
+  mov rsi, [rdi + 48]
+  mov r8, [rdi + 64]
+  mov r9, [rdi + 72]
+  mov r10, [rdi + 80]
+  mov r11, [rdi + 88]
+  mov r12, [rdi + 96]
+  mov r13, [rdi + 104]
+  mov r14, [rdi + 112]
+  mov r15, [rdi + 120]
+  mov rsp, [rdi + 32]
+  mov rdi, [rdi + 56]
+  jmp qword ptr [rip + kw_host_entry]
+
+.p2align 4
+.globl kraftwerk_host_exit
+kraftwerk_host_exit:
+  mov [rip + kw_host_tmp], rdi
+  mov rdi, [rip + kw_host_state]
+  mov [rdi + 0], rax
+  mov [rdi + 8], rcx
+  mov [rdi + 16], rdx
+  mov [rdi + 24], rbx
+  mov [rdi + 32], rsp
+  mov [rdi + 40], rbp
+  mov [rdi + 48], rsi
+  mov [rdi + 64], r8
+  mov [rdi + 72], r9
+  mov [rdi + 80], r10
+  mov [rdi + 88], r11
+  mov [rdi + 96], r12
+  mov [rdi + 104], r13
+  mov [rdi + 112], r14
+  mov [rdi + 120], r15
+  mov rax, [rip + kw_host_tmp]
+  mov [rdi + 56], rax
+)" KW_YMM_SAVE(0) KW_YMM_SAVE(1) KW_YMM_SAVE(2) KW_YMM_SAVE(3)
+    KW_YMM_SAVE(4) KW_YMM_SAVE(5) KW_YMM_SAVE(6) KW_YMM_SAVE(7)
+    KW_YMM_SAVE(8) KW_YMM_SAVE(9) KW_YMM_SAVE(10) KW_YMM_SAVE(11)
+    KW_YMM_SAVE(12) KW_YMM_SAVE(13) KW_YMM_SAVE(14) KW_YMM_SAVE(15) R"(
+  mov rsp, [rip + kw_host_rsp]
+  pushfq
+  pop qword ptr [rdi + 128]
+  cld
+  vzeroupper
+  pop r15
+  pop r14
+  pop r13
+  pop r12
+  pop rbp
+  pop rbx
+  ret
+
+.data
+.p2align 3
+kw_host_rsp: .quad 0
+kw_host_state: .quad 0
+kw_host_entry: .quad 0
+kw_host_tmp: .quad 0
+.text
+.att_syntax prefix
+)");
+#undef KW_YMM_LOAD
+#undef KW_YMM_SAVE
+
+static sigjmp_buf hostFault;
+static volatile sig_atomic_t hostFaultSig = 0;
+
+static void onHostFault(int sig) {
+  hostFaultSig = sig;
+  siglongjmp(hostFault, 1);
+}
+
+/// Runs `entry` natively from `st`. Returns the signal number if the code
+/// faulted (the state is then meaningless), else 0.
+static int runOnHost(HostState &st, uint64_t entry) {
+  static std::vector<uint8_t> altStack;
+  if (altStack.empty()) {
+    altStack.resize(1 << 16);
+    stack_t ss{};
+    ss.ss_sp = altStack.data();
+    ss.ss_size = altStack.size();
+    sigaltstack(&ss, nullptr);
+  }
+  // Only for the duration of the run: faults elsewhere (lifted code) must
+  // still crash.
+  static const int kSigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP};
+  struct sigaction old[std::size(kSigs)];
+  struct sigaction sa {};
+  sa.sa_handler = onHostFault;
+  sa.sa_flags = SA_ONSTACK | SA_NODEFER;
+  sigemptyset(&sa.sa_mask);
+  for (size_t i = 0; i < std::size(kSigs); ++i)
+    sigaction(kSigs[i], &sa, &old[i]);
+  // The exit page: jmp [rip+0] to kraftwerk_host_exit.
+  static bool exitMapped = false;
+  if (!exitMapped) {
+    void *p = mmap(reinterpret_cast<void *>(kReturnAddr), kPage,
+                   PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p != reinterpret_cast<void *>(kReturnAddr)) {
+      errs() << "cannot map the host exit page\n";
+      std::exit(2);
+    }
+    uint8_t jmp[14] = {0xFF, 0x25, 0, 0, 0, 0};
+    uint64_t exitAddr = reinterpret_cast<uint64_t>(&kraftwerk_host_exit);
+    std::memcpy(jmp + 6, &exitAddr, 8);
+    std::memcpy(p, jmp, sizeof(jmp));
+    exitMapped = true;
+  }
+  hostFaultSig = 0;
+  int result = 0;
+  if (sigsetjmp(hostFault, 1)) {
+    // The tested code may have left DF set or the upper ymm halves dirty.
+    asm volatile("cld\n vzeroupper" ::: "memory");
+    result = hostFaultSig;
+  } else {
+    kraftwerk_host_enter(&st, entry);
+  }
+  for (size_t i = 0; i < std::size(kSigs); ++i)
+    sigaction(kSigs[i], &old[i], nullptr);
+  return result;
 }
 
 class Harness {
@@ -299,13 +486,12 @@ public:
       uc_reg_write(uc, kUcGpr[i], slot(i));
     uint64_t eflags = 0x202;
     for (unsigned i = 0; i < kNumFlags; ++i)
-      eflags |= uint64_t(*slot(kNumGPRs + i) & 1) << kEflagsBit[i];
+      eflags |= uint64_t(*slot(kFlagIdx0 + i) & 1) << kEflagsBit[i];
     uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
     for (unsigned i = 0; i < kNumXMMs; ++i)
-      uc_reg_write(uc, UC_X86_REG_XMM0 + i, slot(kNumGPRs + kNumFlags + i));
+      uc_reg_write(uc, UC_X86_REG_XMM0 + i, slot(kXmmIdx0 + i));
     for (unsigned i = 0; i < kNumSegs; ++i)
-      uc_reg_write(uc, kUcSeg[i],
-                   slot(kNumGPRs + kNumFlags + kNumXMMs + i));
+      uc_reg_write(uc, kUcSeg[i], slot(kSegIdx0 + i));
     uint64_t rsp;
     std::memcpy(&rsp, slot(unsigned(Reg::RSP)), 8);
     uint64_t retAddr = *reinterpret_cast<uint64_t *>(rsp);
@@ -324,11 +510,13 @@ public:
       uc_reg_read(uc, kUcGpr[i], slot(i));
     uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags);
     for (unsigned i = 0; i < kNumFlags; ++i)
-      *slot(kNumGPRs + i) = (eflags >> kEflagsBit[i]) & 1;
+      *slot(kFlagIdx0 + i) = (eflags >> kEflagsBit[i]) & 1;
     for (unsigned i = 0; i < kNumXMMs; ++i)
-      uc_reg_read(uc, UC_X86_REG_XMM0 + i, slot(kNumGPRs + kNumFlags + i));
+      uc_reg_read(uc, UC_X86_REG_XMM0 + i, slot(kXmmIdx0 + i));
     for (unsigned i = 0; i < kNumSegs; ++i)
-      uc_reg_read(uc, kUcSeg[i], slot(kNumGPRs + kNumFlags + kNumXMMs + i));
+      uc_reg_read(uc, kUcSeg[i], slot(kSegIdx0 + i));
+    // Unicorn does not execute VEX code: callees keep the upper ymm halves
+    // (their slots are left as they are).
   }
 
   /// Runs one trial; returns false and prints the first difference.
@@ -358,6 +546,9 @@ public:
     for (auto &f : in.flags)
       f = rng() & 1;
     for (auto &x : in.xmm)
+      for (auto &byte : x)
+        byte = rng();
+    for (auto &x : in.ymmh)
       for (auto &byte : x)
         byte = rng();
     for (size_t i = 0; i < argKinds.size() && i < 6; ++i) {
@@ -394,61 +585,91 @@ public:
     // Hardware run.
     resetMemory(scratchInit);
     uint64_t ret = kReturnAddr;
-    std::memcpy(reinterpret_cast<void *>(sp), &ret, 8);
-    uc_mem_write(uc, sp, &ret, 8);
-    for (unsigned i = 0; i < kNumGPRs; ++i)
-      uc_reg_write(uc, kUcGpr[i], &in.gpr[i]);
-    uint64_t eflags = 0x202;
-    for (unsigned i = 0; i < kNumFlags; ++i)
-      eflags |= uint64_t(in.flags[i]) << kEflagsBit[i];
-    uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
-    // The lifter assumes the process default MXCSR.
-    uint32_t mxcsr = 0x1F80;
-    uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr);
-    for (unsigned i = 0; i < kNumXMMs; ++i)
-      uc_reg_write(uc, UC_X86_REG_XMM0 + i, in.xmm[i]);
-    for (unsigned i = 0; i < kNumSegs; ++i)
-      uc_reg_write(uc, kUcSeg[i], &in.seg[i]);
-    envStop.clear();
-    uc_err e = uc_emu_start(uc, entry, kReturnAddr, 0, 50'000'000);
-    if (e == UC_ERR_EXCEPTION)
-      return Skipped;
-    // Random inputs crash real programs easily (bad pointers, APIs the
-    // environment does not provide): such trials say nothing.
-    if (windows && (e != UC_ERR_OK || !envStop.empty())) {
-      if (skipsShown < showSkips) {
-        ++skipsShown;
-        uint64_t pc = 0;
-        uc_reg_read(uc, UC_X86_REG_RIP, &pc);
-        errs() << formatv("  skipped trial {0} at {1:x}: {2}\n", n, pc,
-                          !envStop.empty() ? envStop
-                                           : std::string(uc_strerror(e)));
-      }
-      return Skipped;
-    }
-    if (e != UC_ERR_OK)
-      return mismatch("unicorn: " + std::string(uc_strerror(e)));
-    uint64_t pcAfter;
-    uc_reg_read(uc, UC_X86_REG_RIP, &pcAfter);
-    // A fault on the instruction itself (#DE from div) leaves rip there.
-    if (pcAfter == entry)
-      return Skipped;
-    if (pcAfter != kReturnAddr)
-      return mismatch("unicorn stopped at 0x" + utohexstr(pcAfter) +
-                      " (instruction budget?)");
     State hw{};
-    for (unsigned i = 0; i < kNumGPRs; ++i)
-      uc_reg_read(uc, kUcGpr[i], &hw.gpr[i]);
-    uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags);
-    for (unsigned i = 0; i < kNumFlags; ++i)
-      hw.flags[i] = (eflags >> kEflagsBit[i]) & 1;
-    for (unsigned i = 0; i < kNumXMMs; ++i)
-      uc_reg_read(uc, UC_X86_REG_XMM0 + i, hw.xmm[i]);
-    for (unsigned i = 0; i < kNumSegs; ++i)
-      uc_reg_read(uc, kUcSeg[i], &hw.seg[i]);
     std::vector<uint8_t> hwStack(kStackSize), hwScratch(kScratchSize);
-    uc_mem_read(uc, stack, hwStack.data(), kStackSize);
-    uc_mem_read(uc, scratch, hwScratch.data(), kScratchSize);
+    if (useHost) {
+      HostState hs{};
+      std::copy(std::begin(in.gpr), std::end(in.gpr), hs.gpr);
+      hs.rflags = 0x202;
+      hs.mxcsr = 0x1F80; // the process default the lifter assumes
+      for (unsigned i = 0; i < kNumFlags; ++i)
+        hs.rflags |= uint64_t(in.flags[i] & 1) << kEflagsBit[i];
+      for (unsigned i = 0; i < 16; ++i) {
+        std::memcpy(hs.ymm[i], in.xmm[i], 16);
+        std::memcpy(hs.ymm[i] + 16, in.ymmh[i], 16);
+      }
+      std::memcpy(reinterpret_cast<void *>(sp), &ret, 8);
+      if (runOnHost(hs, entry))
+        return Skipped;
+      std::copy(std::begin(hs.gpr), std::end(hs.gpr), hw.gpr);
+      for (unsigned i = 0; i < kNumFlags; ++i)
+        hw.flags[i] = (hs.rflags >> kEflagsBit[i]) & 1;
+      for (unsigned i = 0; i < 16; ++i) {
+        std::memcpy(hw.xmm[i], hs.ymm[i], 16);
+        std::memcpy(hw.ymmh[i], hs.ymm[i] + 16, 16);
+      }
+      std::copy(std::begin(in.seg), std::end(in.seg), hw.seg);
+      std::memcpy(hwStack.data(), reinterpret_cast<void *>(stack), kStackSize);
+      std::memcpy(hwScratch.data(), reinterpret_cast<void *>(scratch),
+                  kScratchSize);
+    } else {
+      std::memcpy(reinterpret_cast<void *>(sp), &ret, 8);
+      uc_mem_write(uc, sp, &ret, 8);
+      for (unsigned i = 0; i < kNumGPRs; ++i)
+        uc_reg_write(uc, kUcGpr[i], &in.gpr[i]);
+      uint64_t eflags = 0x202;
+      for (unsigned i = 0; i < kNumFlags; ++i)
+        eflags |= uint64_t(in.flags[i]) << kEflagsBit[i];
+      uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
+      // The lifter assumes the process default MXCSR.
+      uint32_t mxcsr = 0x1F80;
+      uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr);
+      for (unsigned i = 0; i < kNumXMMs; ++i)
+        uc_reg_write(uc, UC_X86_REG_XMM0 + i, in.xmm[i]);
+      for (unsigned i = 0; i < kNumSegs; ++i)
+        uc_reg_write(uc, kUcSeg[i], &in.seg[i]);
+      envStop.clear();
+      uc_err e = uc_emu_start(uc, entry, kReturnAddr, 0, 50'000'000);
+      if (e == UC_ERR_EXCEPTION)
+        return Skipped;
+      // Random inputs crash real programs easily (bad pointers, APIs the
+      // environment does not provide): such trials say nothing.
+      if (windows && (e != UC_ERR_OK || !envStop.empty())) {
+        if (skipsShown < showSkips) {
+          ++skipsShown;
+          uint64_t pc = 0;
+          uc_reg_read(uc, UC_X86_REG_RIP, &pc);
+          errs() << formatv("  skipped trial {0} at {1:x}: {2}\n", n, pc,
+                            !envStop.empty() ? envStop
+                                             : std::string(uc_strerror(e)));
+        }
+        return Skipped;
+      }
+      if (e != UC_ERR_OK)
+        return mismatch("unicorn: " + std::string(uc_strerror(e)));
+      uint64_t pcAfter;
+      uc_reg_read(uc, UC_X86_REG_RIP, &pcAfter);
+      // A fault on the instruction itself (#DE from div) leaves rip there.
+      if (pcAfter == entry)
+        return Skipped;
+      if (pcAfter != kReturnAddr)
+        return mismatch("unicorn stopped at 0x" + utohexstr(pcAfter) +
+                        " (instruction budget?)");
+      for (unsigned i = 0; i < kNumGPRs; ++i)
+        uc_reg_read(uc, kUcGpr[i], &hw.gpr[i]);
+      uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags);
+      for (unsigned i = 0; i < kNumFlags; ++i)
+        hw.flags[i] = (eflags >> kEflagsBit[i]) & 1;
+      for (unsigned i = 0; i < kNumXMMs; ++i)
+        uc_reg_read(uc, UC_X86_REG_XMM0 + i, hw.xmm[i]);
+      for (unsigned i = 0; i < kNumSegs; ++i)
+        uc_reg_read(uc, kUcSeg[i], &hw.seg[i]);
+      // Unicorn does not execute VEX code; legacy code keeps the upper
+      // ymm halves.
+      std::memcpy(hw.ymmh, in.ymmh, sizeof(hw.ymmh));
+      uc_mem_read(uc, stack, hwStack.data(), kStackSize);
+      uc_mem_read(uc, scratch, hwScratch.data(), kScratchSize);
+    }
 
     std::vector<std::vector<uint8_t>> hwRegions;
     if (windows)
@@ -496,13 +717,15 @@ public:
       }
       for (Reg r : regs)
         live.set(unsigned(r));
-      unsigned x0 = kNumGPRs + kNumFlags;
+      unsigned x0 = kXmmIdx0;
       live.set(x0); // xmm0
-      if (win)
+      if (win) {
         for (unsigned i = 6; i < 16; ++i)
           live.set(x0 + i);
-      else
+      } else {
         live.set(x0 + 1);
+        live.set(kYmmhIdx0); // ymm0 bits 128..255 (__m256 results)
+      }
     }
     for (unsigned i = 0; i < kNumGPRs; ++i)
       if (live[i] && ((out.gpr[i] ^ hw.gpr[i]) & gprMask))
@@ -512,13 +735,13 @@ public:
                                 in.gpr[i])
                             .str());
     for (unsigned i = 0; i < kNumFlags; ++i)
-      if (live[kNumGPRs + i] && ((flagMask >> kEflagsBit[i]) & 1))
+      if (live[kFlagIdx0 + i] && ((flagMask >> kEflagsBit[i]) & 1))
         if ((out.flags[i] & 1) != hw.flags[i])
           return mismatch(formatv("trial {0}: {1} lifted={2} hw={3}", n,
                                   flagName(i), out.flags[i] & 1, hw.flags[i])
                               .str());
     for (unsigned i = 0; i < kNumXMMs; ++i)
-      if (live[kNumGPRs + kNumFlags + i] &&
+      if (live[kXmmIdx0 + i] &&
           std::memcmp(out.xmm[i], hw.xmm[i], 16) &&
           !(fpLane && bothNaN(out.xmm[i], hw.xmm[i], fpLane)))
         return mismatch(formatv("trial {0}: xmm{1} lifted={2} hw={3}", n, i,
@@ -528,6 +751,13 @@ public:
       if (out.seg[i] != hw.seg[i])
         return mismatch(formatv("trial {0}: {1} lifted={2:x} hw={3:x}", n,
                                 segName(i), out.seg[i], hw.seg[i])
+                            .str());
+    for (unsigned i = 0; i < kNumYMMHs; ++i)
+      if (live[kYmmhIdx0 + i] && std::memcmp(out.ymmh[i], hw.ymmh[i], 16) &&
+          !(fpLane && bothNaN(out.ymmh[i], hw.ymmh[i], fpLane)))
+        return mismatch(formatv("trial {0}: ymm{1} bits 128..255 lifted={2} "
+                                "hw={3}",
+                                n, i, hex16(out.ymmh[i]), hex16(hw.ymmh[i]))
                             .str());
     // With stack promotion, memory below the final rsp is dead.
     size_t liveFrom = 0;
@@ -555,6 +785,8 @@ public:
   }
 
   const std::string &error() const { return err; }
+  /// Run the reference on this CPU instead of in Unicorn.
+  bool useHost = false;
 
 private:
   bool fail(const std::string &m) {
@@ -567,8 +799,9 @@ private:
   }
 
   bool mapBoth(uint64_t addr, uint64_t size) {
+    // Executable for the host reference.
     void *p = mmap(reinterpret_cast<void *>(addr), size,
-                   PROT_READ | PROT_WRITE,
+                   PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == MAP_FAILED || p != reinterpret_cast<void *>(addr))
       return fail("cannot map 0x" + utohexstr(addr) + " in this process");
@@ -783,8 +1016,8 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
 // Instruction forms
 //===----------------------------------------------------------------------===//
 
-/// Operand letters: r GPR, m memory [base+disp8], i immediate, c CL,
-/// 1 the immediate 1, a/d fixed rAX/rDX.
+/// Operand letters: r GPR, x XMM, y YMM, m memory [base+disp8],
+/// i immediate, c CL, 1 the immediate 1.
 struct Form {
   ZydisMnemonic mnemonic;
   const char *operands;
@@ -800,6 +1033,11 @@ struct Form {
     Float32,       // xmm and memory operands hold float lanes
     Float64,       // ... double lanes
     String,        // rsi/rdi point into scratch, small rcx, equal runs
+    VarCount32,    // per-lane shift counts below 70 (vpsllvd)
+    VarCount64,
+    BitOffset,     // bit offset register in -512..511 (bt m, r)
+    SmallCtl,      // low two bytes of the control register below 70
+                   // (bextr start/length, bzhi index)
   } init = None;
   /// Bytes appended before the `ret` (to undo stack effects).
   std::vector<uint8_t> suffix = {};
@@ -808,6 +1046,15 @@ struct Form {
   bool low32 = false;
   /// Instruction bytes to use instead of encoding (string instructions).
   std::vector<uint8_t> raw = {};
+  /// The operand `srcWidth` applies to.
+  unsigned srcIdx = 1;
+  /// Width of memory operands, if not the one from width/srcWidth.
+  unsigned memWidth = 0;
+  /// Index of the operand holding a shift count (SmallCount).
+  int countIdx = 1;
+  /// Compare with this CPU even without --reference=host: Unicorn gets
+  /// the instruction wrong (phadd/phsub with aliased operands).
+  bool hostOnly = false;
 };
 
 using I = Form::Init;
@@ -859,6 +1106,7 @@ std::vector<Form> buildForms() {
       f.push_back({m, "r,r", w, 0});
       f.push_back({m, "r,i", w, 0});
       f.push_back({m, "m,i", w, 0});
+      f.push_back({m, "m,r", w, 0, I::BitOffset});
     }
     for (unsigned cc = ZYDIS_MNEMONIC_CMOVB; cc <= ZYDIS_MNEMONIC_CMOVZ; ++cc)
       if (StringRef(ZydisMnemonicGetString(ZydisMnemonic(cc)))
@@ -955,6 +1203,14 @@ std::vector<Form> buildForms() {
                    w == 32});
     }
 
+  // SSE4.2 crc32: 32-bit accumulator with 8/16/32-bit data, 64-bit with
+  // 8/64-bit data.
+  for (auto [w, sw] : {std::pair{32u, 8u}, std::pair{32u, 16u},
+                       std::pair{32u, 32u}, std::pair{64u, 8u},
+                       std::pair{64u, 64u}}) {
+    f.push_back({ZYDIS_MNEMONIC_CRC32, "r,r", w, sw});
+    f.push_back({ZYDIS_MNEMONIC_CRC32, "r,m", w, sw});
+  }
   // SSE integer, xmm/m128 sources.
   for (ZydisMnemonic m :
        {ZYDIS_MNEMONIC_PCMPGTB, ZYDIS_MNEMONIC_PCMPGTW, ZYDIS_MNEMONIC_PCMPGTD,
@@ -1059,6 +1315,28 @@ std::vector<Form> buildForms() {
         ZYDIS_MNEMONIC_PABSD, ZYDIS_MNEMONIC_PTEST})
     for (const char *ops : {"x,x", "x,m"})
       f.push_back({m, ops, 128, 0});
+  for (auto [m, init, scalar] :
+       {std::tuple{ZYDIS_MNEMONIC_ROUNDSS, I::Float32, 32u},
+        std::tuple{ZYDIS_MNEMONIC_ROUNDSD, I::Float64, 64u},
+        std::tuple{ZYDIS_MNEMONIC_ROUNDPS, I::Float32, 128u},
+        std::tuple{ZYDIS_MNEMONIC_ROUNDPD, I::Float64, 128u}}) {
+    f.push_back({m, "x,x,i", 128, 0, init});
+    f.push_back({m, "x,m,i", 128, scalar, init});
+  }
+  for (ZydisMnemonic m :
+       {ZYDIS_MNEMONIC_PHADDW, ZYDIS_MNEMONIC_PHADDD, ZYDIS_MNEMONIC_PHADDSW,
+        ZYDIS_MNEMONIC_PHSUBW, ZYDIS_MNEMONIC_PHSUBD, ZYDIS_MNEMONIC_PHSUBSW})
+    for (const char *ops : {"x,x", "x,m"}) {
+      Form form{m, ops, 128, 0};
+      form.hostOnly = true;
+      f.push_back(form);
+    }
+  for (auto [m, init] : {std::pair{ZYDIS_MNEMONIC_HADDPS, I::Float32},
+                         std::pair{ZYDIS_MNEMONIC_HSUBPS, I::Float32},
+                         std::pair{ZYDIS_MNEMONIC_HADDPD, I::Float64},
+                         std::pair{ZYDIS_MNEMONIC_HSUBPD, I::Float64}})
+    for (const char *ops : {"x,x", "x,m"})
+      f.push_back({m, ops, 128, 0, init});
   for (ZydisMnemonic m : {ZYDIS_MNEMONIC_PALIGNR, ZYDIS_MNEMONIC_PBLENDW,
                           ZYDIS_MNEMONIC_BLENDPS, ZYDIS_MNEMONIC_BLENDPD})
     for (const char *ops : {"x,x,i", "x,m,i"})
@@ -1152,6 +1430,7 @@ struct Encoded {
   int gpr[4] = {-1, -1, -1, -1}; // GPR index per operand (full register)
   int xmm[4] = {-1, -1, -1, -1}; // XMM index per operand
   uint32_t undefinedFlags = 0;
+  bool vex = false; // VEX-encoded: Unicorn cannot run it
   std::string text;
 };
 
@@ -1196,7 +1475,10 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
     req.operand_count = parts.size();
     for (unsigned i = 0; i < parts.size(); ++i) {
       ZydisEncoderOperand &o = req.operands[i];
-      unsigned w = (i == 1 && form.srcWidth) ? form.srcWidth : form.width;
+      unsigned w =
+          (i == form.srcIdx && form.srcWidth) ? form.srcWidth : form.width;
+      if (parts[i].front() == 'm' && form.memWidth)
+        w = form.memWidth;
       switch (parts[i].front()) {
       case 'r': {
         unsigned maxId = w == 8 ? 20 : 16;
@@ -1222,8 +1504,10 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
       case 'm':
         o.type = ZYDIS_OPERAND_TYPE_MEMORY;
         o.mem.base = gprOf(base, 64);
-        // Keep 16-byte operands 16-byte aligned (movaps-style faults).
-        o.mem.displacement = int8_t(rng()) & (w >= 128 ? ~15 : ~0);
+        // Keep vector operands aligned (movaps-style faults).
+        o.mem.displacement = int8_t(rng()) & (w >= 256   ? ~31
+                                              : w >= 128 ? ~15
+                                                         : ~0);
         // Zydis wants LEA's memory operand sized by the address width.
         o.mem.size = form.mnemonic == ZYDIS_MNEMONIC_LEA ? 8 : w / 8;
         enc.baseReg = base;
@@ -1257,8 +1541,15 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
                  form.mnemonic == ZYDIS_MNEMONIC_CMPSD ||
                  form.mnemonic == ZYDIS_MNEMONIC_CMPPS ||
                  form.mnemonic == ZYDIS_MNEMONIC_CMPPD)
-          v = rng() % 8; // legacy SSE predicates (VEX allows 0..31)
-        else if (form.width == 128 || (form.width == 32 && i == 2))
+          v = rng() % 8; // legacy SSE predicates
+        else if (form.mnemonic == ZYDIS_MNEMONIC_VCMPSS ||
+                 form.mnemonic == ZYDIS_MNEMONIC_VCMPSD ||
+                 form.mnemonic == ZYDIS_MNEMONIC_VCMPPS ||
+                 form.mnemonic == ZYDIS_MNEMONIC_VCMPPD)
+          v = rng() % 32; // AVX predicates
+        else if (form.mnemonic == ZYDIS_MNEMONIC_VCVTPS2PH)
+          v = rng() % 2 ? 0 : 4 + rng() % 4; // round to nearest
+        else if (form.width >= 128 || (form.width == 32 && i == 2))
           v = int8_t(rng()); // shuffle selectors and lane indices
         else if (w == 8 || rng() % 2)
           v = int8_t(v);
@@ -1275,9 +1566,13 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
         o.reg.value = ZYDIS_REGISTER_CL;
         break;
       case 'x':
+      case 'y':
         o.type = ZYDIS_OPERAND_TYPE_REGISTER;
         enc.xmm[i] = rng() % 16;
-        o.reg.value = ZydisRegisterEncode(ZYDIS_REGCLASS_XMM, enc.xmm[i]);
+        o.reg.value = ZydisRegisterEncode(
+            parts[i].front() == 'x' ? ZYDIS_REGCLASS_XMM : ZYDIS_REGCLASS_YMM,
+            enc.xmm[i]);
+        o.reg.is4 = i == 3; // vblendvps etc.: register in imm[7:4]
         break;
       case '1':
         o.type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
@@ -1305,6 +1600,7 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
       continue;
     if (insn.cpu_flags)
       enc.undefinedFlags = insn.cpu_flags->undefined;
+    enc.vex = insn.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX;
     // Shifts/rotates: OF is architecturally undefined unless the count is 1.
     bool shiftLike = form.mnemonic == ZYDIS_MNEMONIC_SHL ||
                      form.mnemonic == ZYDIS_MNEMONIC_SHR ||
@@ -1333,6 +1629,271 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
     return enc;
   }
   return std::nullopt;
+}
+
+ZydisMnemonic mnemonicNamed(StringRef name) {
+  for (unsigned m = 0; m <= ZYDIS_MNEMONIC_MAX_VALUE; ++m)
+    if (name == ZydisMnemonicGetString(ZydisMnemonic(m)))
+      return ZydisMnemonic(m);
+  return ZYDIS_MNEMONIC_INVALID;
+}
+
+bool encodable(const Form &f) {
+  std::mt19937_64 r(7);
+  return encodeForm(f, r).has_value();
+}
+
+/// VEX forms of the legacy SSE forms: the VEX mnemonic with an extra vvvv
+/// source after the destination, or with the same operands; then the
+/// 256-bit form (x -> y for all operands, all but the last or all but the
+/// first; memory twice as wide or as wide). The encoder decides which
+/// shapes exist.
+std::vector<Form> vexForms(const std::vector<Form> &legacy) {
+  std::vector<Form> out;
+  auto joinOps = [](ArrayRef<std::string> ops) {
+    std::string r;
+    for (const std::string &o : ops)
+      r += (r.empty() ? "" : ",") + o;
+    return r;
+  };
+  // Operand strings must outlive the forms.
+  static std::vector<std::unique_ptr<std::string>> strings;
+  auto keep = [&](std::string str) {
+    strings.push_back(std::make_unique<std::string>(std::move(str)));
+    return strings.back()->c_str();
+  };
+  for (const Form &l : legacy) {
+    if (!l.raw.empty() || !StringRef(l.operands).contains('x'))
+      continue;
+    ZydisMnemonic vm = mnemonicNamed(
+        ("v" + StringRef(ZydisMnemonicGetString(l.mnemonic))).str());
+    if (vm == ZYDIS_MNEMONIC_INVALID)
+      continue;
+    SmallVector<StringRef> parts;
+    StringRef(l.operands).split(parts, ',');
+    std::vector<std::string> ops(parts.begin(), parts.end());
+    int memIdx = -1;
+    for (unsigned i = 0; i < ops.size(); ++i)
+      if (ops[i] == "m")
+        memIdx = i;
+    unsigned memw = memIdx < 0 ? 0
+                    : unsigned(memIdx) == l.srcIdx && l.srcWidth
+                        ? l.srcWidth
+                        : l.width;
+    std::optional<Form> v128;
+    for (bool insert : {true, false}) {
+      if (insert && ops[0] != "x")
+        continue;
+      std::vector<std::string> vops = ops;
+      Form f = l;
+      f.mnemonic = vm;
+      if (insert) {
+        vops.insert(vops.begin() + 1, "x");
+        f.srcIdx = l.srcIdx + 1;
+        f.countIdx = l.countIdx + 1;
+      }
+      f.operands = keep(joinOps(vops));
+      f.memWidth = memw;
+      if (encodable(f)) {
+        v128 = f;
+        break;
+      }
+    }
+    if (!v128)
+      continue;
+    out.push_back(*v128);
+    SmallVector<StringRef> vparts;
+    StringRef(v128->operands).split(vparts, ',');
+    std::vector<unsigned> xs;
+    for (unsigned i = 0; i < vparts.size(); ++i)
+      if (vparts[i] == "x")
+        xs.push_back(i);
+    bool found = false;
+    for (int skip : {-1, int(xs.size()) - 1, 0}) {
+      for (unsigned mw : {2 * memw, memw}) {
+        std::vector<std::string> wops(vparts.begin(), vparts.end());
+        for (unsigned k = 0; k < xs.size(); ++k)
+          if (int(k) != skip)
+            wops[xs[k]] = "y";
+        Form f = *v128;
+        f.operands = keep(joinOps(wops));
+        f.width = l.width == 128 ? 256 : l.width;
+        f.memWidth = mw;
+        if (encodable(f)) {
+          out.push_back(f);
+          found = true;
+          break;
+        }
+        if (!memw)
+          break;
+      }
+      if (found || xs.size() < 2)
+        break;
+    }
+  }
+  return out;
+}
+
+/// AVX/AVX2/FMA forms without a legacy SSE counterpart.
+std::vector<Form> avxForms() {
+  std::vector<Form> f;
+  auto add = [&](ZydisMnemonic m, const char *ops, unsigned w,
+                 unsigned memw = 0, Form::Init init = Form::None,
+                 int countIdx = 1) {
+    Form form{m, ops, w, 0, init};
+    form.memWidth = memw;
+    form.countIdx = countIdx;
+    f.push_back(form);
+  };
+  add(ZYDIS_MNEMONIC_VSTMXCSR, "m", 32);
+  add(ZYDIS_MNEMONIC_VZEROUPPER, "", 0);
+  add(ZYDIS_MNEMONIC_VZEROALL, "", 0);
+  add(ZYDIS_MNEMONIC_VBROADCASTSS, "x,m", 128, 32);
+  add(ZYDIS_MNEMONIC_VBROADCASTSS, "y,m", 256, 32);
+  add(ZYDIS_MNEMONIC_VBROADCASTSS, "x,x", 128);
+  add(ZYDIS_MNEMONIC_VBROADCASTSS, "y,x", 256);
+  add(ZYDIS_MNEMONIC_VBROADCASTSD, "y,m", 256, 64);
+  add(ZYDIS_MNEMONIC_VBROADCASTSD, "y,x", 256);
+  add(ZYDIS_MNEMONIC_VBROADCASTF128, "y,m", 256, 128);
+  add(ZYDIS_MNEMONIC_VBROADCASTI128, "y,m", 256, 128);
+  for (auto [m, lw] : {std::pair{ZYDIS_MNEMONIC_VPBROADCASTB, 8u},
+                       std::pair{ZYDIS_MNEMONIC_VPBROADCASTW, 16u},
+                       std::pair{ZYDIS_MNEMONIC_VPBROADCASTD, 32u},
+                       std::pair{ZYDIS_MNEMONIC_VPBROADCASTQ, 64u}}) {
+    add(m, "x,x", 128);
+    add(m, "x,m", 128, lw);
+    add(m, "y,x", 256);
+    add(m, "y,m", 256, lw);
+  }
+  for (ZydisMnemonic m :
+       {ZYDIS_MNEMONIC_VINSERTF128, ZYDIS_MNEMONIC_VINSERTI128}) {
+    add(m, "y,y,x,i", 256);
+    add(m, "y,y,m,i", 256, 128);
+  }
+  for (ZydisMnemonic m :
+       {ZYDIS_MNEMONIC_VEXTRACTF128, ZYDIS_MNEMONIC_VEXTRACTI128}) {
+    add(m, "x,y,i", 256);
+    add(m, "m,y,i", 256, 128);
+  }
+  for (ZydisMnemonic m :
+       {ZYDIS_MNEMONIC_VPERM2F128, ZYDIS_MNEMONIC_VPERM2I128}) {
+    add(m, "y,y,y,i", 256);
+    add(m, "y,y,m,i", 256, 256);
+  }
+  for (ZydisMnemonic m : {ZYDIS_MNEMONIC_VPERMQ, ZYDIS_MNEMONIC_VPERMPD}) {
+    add(m, "y,y,i", 256);
+    add(m, "y,m,i", 256, 256);
+  }
+  for (ZydisMnemonic m : {ZYDIS_MNEMONIC_VPERMD, ZYDIS_MNEMONIC_VPERMPS}) {
+    add(m, "y,y,y", 256);
+    add(m, "y,y,m", 256, 256);
+  }
+  for (ZydisMnemonic m :
+       {ZYDIS_MNEMONIC_VPERMILPS, ZYDIS_MNEMONIC_VPERMILPD}) {
+    add(m, "x,x,i", 128);
+    add(m, "x,m,i", 128, 128);
+    add(m, "y,y,i", 256);
+    add(m, "y,m,i", 256, 256);
+    add(m, "x,x,x", 128);
+    add(m, "x,x,m", 128, 128);
+    add(m, "y,y,y", 256);
+    add(m, "y,y,m", 256, 256);
+  }
+  add(ZYDIS_MNEMONIC_VPBLENDD, "x,x,x,i", 128);
+  add(ZYDIS_MNEMONIC_VPBLENDD, "x,x,m,i", 128, 128);
+  add(ZYDIS_MNEMONIC_VPBLENDD, "y,y,y,i", 256);
+  add(ZYDIS_MNEMONIC_VPBLENDD, "y,y,m,i", 256, 256);
+  for (ZydisMnemonic m : {ZYDIS_MNEMONIC_VPBLENDVB, ZYDIS_MNEMONIC_VBLENDVPS,
+                          ZYDIS_MNEMONIC_VBLENDVPD}) {
+    add(m, "x,x,x,x", 128);
+    add(m, "x,x,m,x", 128, 128);
+    add(m, "y,y,y,y", 256);
+    add(m, "y,y,m,y", 256, 256);
+  }
+  for (ZydisMnemonic m : {ZYDIS_MNEMONIC_PBLENDVB, ZYDIS_MNEMONIC_BLENDVPS,
+                          ZYDIS_MNEMONIC_BLENDVPD}) {
+    add(m, "x,x", 128);
+    add(m, "x,m", 128, 128);
+  }
+  for (ZydisMnemonic m :
+       {ZYDIS_MNEMONIC_VMASKMOVPS, ZYDIS_MNEMONIC_VMASKMOVPD,
+        ZYDIS_MNEMONIC_VPMASKMOVD, ZYDIS_MNEMONIC_VPMASKMOVQ}) {
+    add(m, "x,x,m", 128, 128);
+    add(m, "y,y,m", 256, 256);
+    add(m, "m,x,x", 128, 128);
+    add(m, "m,y,y", 256, 256);
+  }
+  for (auto [m, init] :
+       {std::pair{ZYDIS_MNEMONIC_VPSLLVD, Form::VarCount32},
+        std::pair{ZYDIS_MNEMONIC_VPSLLVQ, Form::VarCount64},
+        std::pair{ZYDIS_MNEMONIC_VPSRLVD, Form::VarCount32},
+        std::pair{ZYDIS_MNEMONIC_VPSRLVQ, Form::VarCount64},
+        std::pair{ZYDIS_MNEMONIC_VPSRAVD, Form::VarCount32}}) {
+    add(m, "x,x,x", 128, 0, init, 2);
+    add(m, "x,x,m", 128, 128, init, 2);
+    add(m, "y,y,y", 256, 0, init, 2);
+    add(m, "y,y,m", 256, 256, init, 2);
+  }
+  // BMI1 / BMI2 (VEX-encoded GPR instructions).
+  for (unsigned w : {32u, 64u}) {
+    for (ZydisMnemonic m : {ZYDIS_MNEMONIC_ANDN, ZYDIS_MNEMONIC_PDEP,
+                            ZYDIS_MNEMONIC_PEXT, ZYDIS_MNEMONIC_MULX}) {
+      add(m, "r,r,r", w);
+      add(m, "r,r,m", w, w);
+    }
+    for (ZydisMnemonic m : {ZYDIS_MNEMONIC_BLSI, ZYDIS_MNEMONIC_BLSR,
+                            ZYDIS_MNEMONIC_BLSMSK}) {
+      add(m, "r,r", w);
+      add(m, "r,m", w, w);
+    }
+    for (ZydisMnemonic m : {ZYDIS_MNEMONIC_BEXTR, ZYDIS_MNEMONIC_BZHI}) {
+      add(m, "r,r,r", w, 0, Form::SmallCtl, 2);
+      add(m, "r,m,r", w, w, Form::SmallCtl, 2);
+    }
+    for (ZydisMnemonic m : {ZYDIS_MNEMONIC_SHLX, ZYDIS_MNEMONIC_SHRX,
+                            ZYDIS_MNEMONIC_SARX}) {
+      add(m, "r,r,r", w);
+      add(m, "r,m,r", w, w);
+    }
+    add(ZYDIS_MNEMONIC_RORX, "r,r,i", w);
+    add(ZYDIS_MNEMONIC_RORX, "r,m,i", w, w);
+  }
+  // F16C (vcvtps2ph immediates restricted to round-to-nearest).
+  add(ZYDIS_MNEMONIC_VCVTPH2PS, "x,x", 128);
+  add(ZYDIS_MNEMONIC_VCVTPH2PS, "x,m", 128, 64);
+  add(ZYDIS_MNEMONIC_VCVTPH2PS, "y,x", 256);
+  add(ZYDIS_MNEMONIC_VCVTPH2PS, "y,m", 256, 128);
+  add(ZYDIS_MNEMONIC_VCVTPS2PH, "x,x,i", 128, 0, Form::Float32);
+  add(ZYDIS_MNEMONIC_VCVTPS2PH, "m,x,i", 128, 64, Form::Float32);
+  add(ZYDIS_MNEMONIC_VCVTPS2PH, "x,y,i", 256, 0, Form::Float32);
+  add(ZYDIS_MNEMONIC_VCVTPS2PH, "m,y,i", 256, 128, Form::Float32);
+  // 256-bit sources narrowed to xmm, from memory.
+  for (auto [m, init] : {std::pair{ZYDIS_MNEMONIC_VCVTPD2PS, Form::Float64},
+                         std::pair{ZYDIS_MNEMONIC_VCVTTPD2DQ, Form::Float64},
+                         std::pair{ZYDIS_MNEMONIC_VCVTPD2DQ, Form::Float64}})
+    add(m, "x,m", 256, 256, init);
+  for (ZydisMnemonic m : {ZYDIS_MNEMONIC_VTESTPS, ZYDIS_MNEMONIC_VTESTPD}) {
+    add(m, "x,x", 128);
+    add(m, "x,m", 128, 128);
+    add(m, "y,y", 256);
+    add(m, "y,m", 256, 256);
+  }
+  for (const char *op : {"fmadd", "fmsub", "fnmadd", "fnmsub"})
+    for (const char *order : {"132", "213", "231"})
+      for (auto [sfx, fw] : {std::pair{"ps", 32u}, std::pair{"pd", 64u},
+                             std::pair{"ss", 32u}, std::pair{"sd", 64u}}) {
+        ZydisMnemonic m = mnemonicNamed(
+            (Twine("v") + op + order + sfx).str());
+        Form::Init init = fw == 32 ? Form::Float32 : Form::Float64;
+        bool scalar = StringRef(sfx) == "ss" || StringRef(sfx) == "sd";
+        add(m, "x,x,x", 128, 0, init);
+        add(m, "x,x,m", 128, scalar ? fw : 128, init);
+        if (!scalar) {
+          add(m, "y,y,y", 256, 0, init);
+          add(m, "y,y,m", 256, 256, init);
+        }
+      }
+  return f;
 }
 
 int runForms(mlir::MLIRContext &ctx) {
@@ -1376,7 +1937,14 @@ int runForms(mlir::MLIRContext &ctx) {
   unsigned tested = 0, failedForms = 0, skippedTrials = 0;
   constexpr uint32_t kAllFlags = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) |
                                  (1 << 7) | (1 << 11);
-  for (const Form &form : buildForms()) {
+  std::vector<Form> allForms = buildForms();
+  std::vector<Form> vex = vexForms(allForms);
+  std::vector<Form> avx = avxForms();
+  allForms.insert(allForms.end(), vex.begin(), vex.end());
+  allForms.insert(allForms.end(), avx.begin(), avx.end());
+  if (verbose)
+    outs() << vex.size() << " VEX forms derived from legacy forms\n";
+  for (const Form &form : allForms) {
     if (!filter.empty() && filter != ZydisMnemonicGetString(form.mnemonic))
       continue;
     for (unsigned v = 0; v < variants; ++v) {
@@ -1387,6 +1955,7 @@ int runForms(mlir::MLIRContext &ctx) {
         break;
       }
       ++tested;
+      harness.useHost = reference == "host" || enc->vex || form.hostOnly;
       std::vector<uint8_t> page(kPage, 0);
       std::copy(enc->bytes.begin(), enc->bytes.end(), page.begin());
       BinaryImage img = BinaryImage::fromBytes(kCodeAddr, page);
@@ -1439,10 +2008,33 @@ int runForms(mlir::MLIRContext &ctx) {
         }
         if (form.init == Form::SmallCount && inputRng() % 4) {
           uint64_t c = inputRng() % 80;
-          if (e.xmm[1] >= 0)
-            std::memcpy(s.xmm[e.xmm[1]], &c, 8);
+          if (e.xmm[form.countIdx] >= 0)
+            std::memcpy(s.xmm[e.xmm[form.countIdx]], &c, 8);
           else if (memOp)
             std::memcpy(memOp, &c, 8);
+        }
+        if (form.init == Form::VarCount32 || form.init == Form::VarCount64) {
+          unsigned lw = form.init == Form::VarCount32 ? 4 : 8;
+          uint8_t *p = e.xmm[form.countIdx] >= 0 ? nullptr : memOp;
+          for (unsigned off = 0; off < 32; off += lw) {
+            uint64_t c = inputRng() % 70;
+            if (p)
+              std::memcpy(p + off, &c, lw);
+            else if (off < 16)
+              std::memcpy(s.xmm[e.xmm[form.countIdx]] + off, &c, lw);
+            else
+              std::memcpy(s.ymmh[e.xmm[form.countIdx]] + off - 16, &c, lw);
+          }
+        }
+        if (form.init == Form::BitOffset && e.gpr[1] >= 0) {
+          int64_t off = int64_t(inputRng() % 1024) - 512;
+          uint64_t m = form.width == 64 ? ~0ull : (1ull << form.width) - 1;
+          uint64_t &r = s.gpr[e.gpr[1]];
+          r = (r & ~m) | (uint64_t(off) & m);
+        }
+        if (form.init == Form::SmallCtl && e.gpr[form.countIdx] >= 0) {
+          uint64_t &r = s.gpr[e.gpr[form.countIdx]];
+          r = (r & ~0xFFFFull) | (inputRng() % 70) | (inputRng() % 70) << 8;
         }
         if (form.init == Form::String) {
           // rsi -> ptr, rdi -> ptr + 512, rcx small; equal runs so that
@@ -1474,8 +2066,10 @@ int runForms(mlir::MLIRContext &ctx) {
           };
           for (auto &x : s.xmm)
             fill(x, 16);
+          for (auto &x : s.ymmh)
+            fill(x, 16);
           if (memOp)
-            fill(memOp, 16);
+            fill(memOp, 32);
         }
       };
       bool ok = true;
@@ -1555,6 +2149,18 @@ int main(int argc, char **argv) {
       (emulateLoaderOpt && emulateStopAt && !harness.loadSnapshot(*loaderRun))) {
     errs() << harness.error() << "\n";
     return 2;
+  }
+  if (reference != "unicorn" && reference != "host") {
+    errs() << "--reference must be unicorn or host\n";
+    return 2;
+  }
+  if (reference == "host") {
+    if (emulateLoaderOpt || bridgeCalls) {
+      errs() << "--reference=host runs without the Windows environment and "
+                "the call bridge\n";
+      return 2;
+    }
+    harness.useHost = true;
   }
 
   unsigned failures = 0;

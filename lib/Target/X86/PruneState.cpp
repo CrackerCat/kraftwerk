@@ -38,13 +38,12 @@ using namespace kraftwerk::x86;
 
 namespace {
 
-constexpr unsigned kFlag0 = kNumGPRs;
-constexpr unsigned kXmm0 = kNumGPRs + kNumFlags;
-constexpr unsigned kSeg0 = kXmm0 + kNumXMMs;
-constexpr unsigned kMemIdx = kNumStateValues - 1;
+constexpr unsigned kXmm0 = kXmmIdx0;
+constexpr unsigned kSeg0 = kSegIdx0;
 
 unsigned gpr(Reg r) { return unsigned(r); }
 unsigned xmm(unsigned i) { return kXmm0 + i; }
+unsigned ymmh(unsigned i) { return kYmmhIdx0 + i; }
 
 } // namespace
 
@@ -63,15 +62,20 @@ ConventionInfo kraftwerk::x86::conventionInfo(Convention c) {
       info.returned.set(gpr(r));
     info.returned.set(xmm(0));
     info.returned.set(xmm(1));
+    info.returned.set(ymmh(0)); // __m256 results
     for (Reg r : {Reg::RDI, Reg::RSI, Reg::RDX, Reg::RCX, Reg::R8, Reg::R9,
                   Reg::RAX})
       info.arguments.set(gpr(r));
-    for (unsigned i = 0; i < 8; ++i)
+    for (unsigned i = 0; i < 8; ++i) {
       info.arguments.set(xmm(i));
+      info.arguments.set(ymmh(i)); // __m256 arguments
+    }
   } else if (c == Convention::Win64) {
     for (Reg r : {Reg::RBX, Reg::RBP, Reg::RDI, Reg::RSI, Reg::R12, Reg::R13,
                   Reg::R14, Reg::R15})
       info.calleeSaved.set(gpr(r));
+    // Only the low halves of xmm6-15 are preserved; the upper ymm halves
+    // are volatile in both conventions.
     for (unsigned i = 6; i < 16; ++i)
       info.calleeSaved.set(xmm(i));
     info.returned.set(gpr(Reg::RAX));

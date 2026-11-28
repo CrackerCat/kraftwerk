@@ -84,7 +84,6 @@ std::optional<Convention> kraftwerk::x86::parseConvention(StringRef s) {
 namespace {
 
 constexpr unsigned kRsp = unsigned(Reg::RSP);
-constexpr unsigned kMemIdx = kNumStateValues - 1;
 
 /// Stack-pointer lattice: Bottom (not yet known) < NotSP, SP(off) < Top.
 struct Lat {

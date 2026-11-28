@@ -32,7 +32,7 @@
 # private, both canary loads read the same memory, and the failure call
 # disappears. Only the canary load is left.
 # RUN: kraftwerk-lift %t --func=clz32 --promote-stack=sysv | FileCheck %s --check-prefix=CANARY
-# CANARY:     mach.load %arg40
+# CANARY:     mach.load %arg56
 # CANARY-NOT: mach.store
 # CANARY-NOT: mach.call
 # CANARY-NOT: mach.load

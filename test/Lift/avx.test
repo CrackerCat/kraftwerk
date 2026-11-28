@@ -1,0 +1,34 @@
+# AVX2/FMA code (VEX forms through the legacy SSE semantics, 256-bit forms
+# per 128-bit half, and AVX-only instructions), lifted + JIT vs. this CPU.
+# REQUIRES: host-avx2
+# RUN: clang -O2 -mavx2 -mfma -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/avx.c -o %t
+# RUN: kraftwerk-lift --survey %t | FileCheck %s --check-prefix=SURVEY
+# SURVEY: functions: 8 (0 found through calls), lifted without gaps: 8
+# RUN: kraftwerk-difftest %t --reference=host --trials=50 \
+# RUN:   --func=count_eq:ptr,small,any --func=dot:ptr,ptr,small,nan64 \
+# RUN:   --func=saxpy:ptr,ptr,small,nan32 --func=max_of:ptr,small \
+# RUN:   --func=shuffle:ptr,ptr,ptr --func=shifts:ptr,ptr,ptr \
+# RUN:   --func=masked_copy:ptr,ptr,any --func=convert:ptr,nan64 \
+# RUN:   | FileCheck %s
+# The same after the SysV ABI pipeline (state pruning, stack promotion).
+# RUN: kraftwerk-difftest %t --reference=host --trials=50 --abi=sysv \
+# RUN:   --func=count_eq:ptr,small,any --func=dot:ptr,ptr,small,nan64 \
+# RUN:   --func=saxpy:ptr,ptr,small,nan32 --func=max_of:ptr,small \
+# RUN:   --func=shuffle:ptr,ptr,ptr --func=shifts:ptr,ptr,ptr \
+# RUN:   --func=masked_copy:ptr,ptr,any --func=convert:ptr,nan64 \
+# RUN:   | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-8: PASS
+
+# Upper halves: VEX.128 writes zero bits 128..255 of the destination (the
+# ymm-high state value of xmm0 is argument 40), legacy SSE leaves them, a
+# 256-bit add is split into its halves, vzeroupper zeroes them all.
+# RUN: kraftwerk-lift -O --hex="c5 f1 fe c2 c3" | FileCheck %s --check-prefix=V128
+# V128: return {{.*}}, %arg39, %c0_i128, %arg41,
+# RUN: kraftwerk-lift -O --hex="66 0f fe c1 c3" | FileCheck %s --check-prefix=LEGACY
+# LEGACY: return {{.*}}, %arg39, %arg40, %arg41,
+# RUN: kraftwerk-lift -O --hex="c5 f5 fe c2 c3" | FileCheck %s --check-prefix=V256
+# V256-DAG: arith.addi {{.*}} : vector<4xi32>
+# V256-DAG: arith.addi {{.*}} : vector<4xi32>
+# RUN: kraftwerk-lift -O --hex="c5 f8 77 c3" | FileCheck %s --check-prefix=VZU
+# VZU: return {{.*}}, %arg39, %c0_i128, %c0_i128, %c0_i128,

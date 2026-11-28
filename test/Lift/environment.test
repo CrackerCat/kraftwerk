@@ -10,6 +10,12 @@
 # LLVM-DAG: declare i64 @__kraftwerk_xgetbv(i32)
 # LLVM-DAG: declare i64 @__kraftwerk_rdtsc()
 
+# rdrand/rdseed: the value with the success flag (CF) above it.
+# RUN: kraftwerk-lift -O --hex="48 0f c7 f0 0f c7 f9 c3" | FileCheck %s --check-prefix=RAND
+# RAND: %[[R:.*]] = mach.opaque "rdrand"() : () -> i65
+# RAND: mach.slice %[[R]][0] : i65 -> i64
+# RAND: mach.opaque "rdseed"() : () -> i33
+
 # An unused rdtsc is kept (the op is not pure).
 # RUN: kraftwerk-lift -O --hex="0f 31 31 c0 31 d2 c3" | FileCheck %s --check-prefix=KEEP
 # KEEP: mach.opaque "rdtsc"

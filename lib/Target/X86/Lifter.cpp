@@ -350,7 +350,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       return emitRepString(in, block, state, sb);
     sb.begin(addr, in.insn, in.ops, loc);
     bool sysInt = in.insn.mnemonic == ZYDIS_MNEMONIC_INT && !in.isFastFail();
-    if (sysInt || !liftSemantics(sb, in.insn.mnemonic)) {
+    if (sysInt || !liftInstruction(sb, in.insn.mnemonic)) {
       if (opts.stubUntranslatable && !opts.onUnsupported) {
         // Continue at this instruction, outside what is lifted.
         Value c = arith::ConstantOp::create(
@@ -478,7 +478,7 @@ LogicalResult FunctionLifter::emitRepString(const Insn &in, Block *header,
   b.setInsertionPointToEnd(body);
   state = MachineState::fromRange(body->getArguments());
   sb.begin(in.addr, in.insn, in.ops, loc);
-  if (!liftSemantics(sb, in.insn.mnemonic))
+  if (!liftInstruction(sb, in.insn.mnemonic))
     return error(in.addr, "no semantics for '" + in.text + "'");
   if (failed(sb.finish()))
     return error(in.addr, "cannot lift '" + in.text + "': " + sb.error());
@@ -534,6 +534,9 @@ void emitStateWrapper(ModuleOp module, func::FuncOp fn) {
   for (unsigned i = 0; i < kNumSegs; ++i)
     args.push_back(
         LLVM::LoadOp::create(b, loc, b.getI64Type(), at(StateLayout::seg(i))));
+  for (unsigned i = 0; i < kNumYMMHs; ++i)
+    args.push_back(LLVM::LoadOp::create(b, loc, b.getIntegerType(128),
+                                        at(StateLayout::ymmh(i)), 1));
   args.push_back(mach::UndefOp::create(b, loc, mach::MemType::get(ctx)));
   auto call = func::CallOp::create(b, loc, fn, args);
   unsigned r = 0;
@@ -549,6 +552,9 @@ void emitStateWrapper(ModuleOp module, func::FuncOp fn) {
                           1);
   for (unsigned i = 0; i < kNumSegs; ++i)
     LLVM::StoreOp::create(b, loc, call.getResult(r++), at(StateLayout::seg(i)));
+  for (unsigned i = 0; i < kNumYMMHs; ++i)
+    LLVM::StoreOp::create(b, loc, call.getResult(r++),
+                          at(StateLayout::ymmh(i)), 1);
   func::ReturnOp::create(b, loc);
 }
 

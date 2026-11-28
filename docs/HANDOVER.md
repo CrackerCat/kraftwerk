@@ -1,16 +1,15 @@
-# Kraftwerk handover (2026-11-28, end of session 3)
+# Kraftwerk handover (2026-11-28, end of session 4)
 
 Start here in a new session, then read `docs/design.md`.
 
 ## Status in one paragraph
 
-Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (347 mnemonics incl. SSE up to 4.1 and scalar/packed FP) lift to the `mach` dialect, export to LLVM IR and match Unicorn on random state; 99.99% of the functions in the locally built LLVM tools and 99.84% in unprotected Windows binaries lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. 29 lit tests pass (2 need SiMBA).
+Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. 30 lit tests pass (2 need SiMBA, 1 needs a host with AVX2 and FMA).
 
 ## Starting a new session
 
-1. The checkout is still at `/home/adam/github/heber` (the session that renamed the project ran inside it). Move it and configure a fresh build, since the CMake cache holds absolute paths:
+1. The checkout is at `/home/adam/github/kraftwerk` (moved from `heber` in session 4). A fresh build:
    ```
-   mv /home/adam/github/heber /home/adam/github/kraftwerk
    cd /home/adam/github/kraftwerk
    cmake -G Ninja -S . -B build -DMLIR_DIR=/home/adam/llvm/23.1.6/install/lib/cmake/mlir \
      -DLLVM_EXTERNAL_LIT=/home/adam/llvm/23.1.6/build/bin/llvm-lit \
@@ -20,14 +19,13 @@ Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. M
    ninja -C build && ninja -C build check-kraftwerk
    ```
    Without `-DKRAFTWERK_SIMBA_DIR` everything builds; `--mba` and the 2 SiMBA tests are then unavailable/unsupported.
-2. Claude Code keeps per-project memory under a path derived from the working directory; after the move it starts empty for the new path (nothing important was stored there).
-3. The Kraftwerk repo has no remote yet (the user has not given a URL; "public or private" is still open). SiMBA's `core-library` branch is pushed.
+2. The Kraftwerk repo has no remote yet (the user has not given a URL; "public or private" is still open). SiMBA's `core-library` branch is pushed.
 
 ## Where things are
 
 | What | Where |
 | --- | --- |
-| Kraftwerk repo | `/home/adam/github/heber`, to be moved to `/home/adam/github/kraftwerk`; branch `main`, latest commit d2afee6 (5 commits: 8a6021c initial, 92ada63 rename + loader emulation, 31ea4a5 Windows difftest + call bridge, d2afee6 unbounded tables + nonlinear MBA); no remote |
+| Kraftwerk repo | `/home/adam/github/kraftwerk`, branch `main`; no remote. Session 4's AVX work is uncommitted unless the user asked for a commit (check `git log`) |
 | Design (condensed) | `docs/design.md` in this repo |
 | Design (full doc with architecture diagram) | https://claude.ai/artifact/HaHNcdfXtfwWDU4ZGqcJif (private Claude Doc; still says Heber) |
 | SiMBA core library | worktree `/home/adam/github/simba-core`, branch `core-library` (commits 31ac437 SiMBACore + tree API, 18ab60c algebraic prover + import), pushed to `github.com/pgarba/SiMBA-`; no pull request opened |
@@ -121,7 +119,15 @@ These numbers are the bar Kraftwerk's milestones 2–4 have to beat (see docs/de
   - String instructions movs/stos/lods/cmps/scas, plain and rep/repe/repne (the lifter builds the rcx loop).
   - SSE/SSE2/SSSE3/SSE4.1 integer: moves, logic, add/sub (incl. saturating), compares, min/max, multiplies, pmaddwd, psadbw, pavg, pabs, shifts (incl. pslldq/psrldq), unpack/pack, pshufd/lw/hw/b, shufps/pd, palignr, blends, pinsr/pextr, pmovzx/sx, pmovmskb/movmskps/pd, ptest, partial moves (movss/sd/lps/hps/lhps/hlps).
   - SSE floating point (scalar and packed single/double): add/sub/mul/div/min/max/sqrt, cmpss-style predicates, ucomis/comis, cvtsi2s*, cvt(t)s*2si, cvtss2sd/cvtsd2ss, cvtdq2pd/ps, cvt(t)ps2dq, cvtps2pd/cvtpd2ps, cvt(t)pd2dq, movddup/movsldup/movshdup.
-- **`utils/kraftwerk-tblgen -gen-x86-semantics`** compiles the spec into C++ calls on `SemBuilder`. The grammar is in the file header. Besides `bind`/`set` it has `setif` (conditional register write that keeps the full old value, for cmpxchg/bsf) and `lanes` (a per-lane lambda: `(lanes 16, $x, $y, (op 0), (op 1), (add $x, $y))`; lane results may change width, so packs and interleaves are lane maps too).
+  - Added in session 4: SSE3/SSSE3 horizontal add/sub (haddps/pd, hsubps/pd, phadd/phsub w/d/sw), SSE4.1 round{ss,sd,ps,pd} and the variable blends pblendvb/blendvps/blendvpd (implicit xmm0), SSE4.2 crc32 (CRC-32C bit by bit), bt/bts/btr/btc with a register bit offset into memory (signed, addresses beyond the operand), rdrand/rdseed (`mach.opaque` returning value and CF), BMI1/BMI2 (andn, bextr, blsi, blsmsk, blsr, bzhi, pdep, pext, rorx, sarx, shlx, shrx, mulx), F16C (vcvtph2ps; vcvtps2ph with round-to-nearest only, other immediate modes are refused).
+  - **AVX/AVX2/FMA** (session 4, see below): vzeroupper/vzeroall, broadcasts, vinsert/vextract{f,i}128, vperm2{f,i}128, vpermq/pd, vpermd/ps, vpermilps/pd (immediate and variable), vpblendd, vpblendvb/vblendvps/pd, vmaskmovps/pd and vpmaskmovd/q, vpsllv/vpsrlv/vpsrav, vtestps/pd, the 256-bit forms that cross halves (vpmovzx/sx, vcvtdq2pd, vcvtps2pd, vcvtpd2ps, vcvt(t)pd2dq, vshufpd), and all 48 FMA forms (vf{,n}m{add,sub}{132,213,231}{ps,pd,ss,sd}, one `math.fma` each; negation is exact).
+- **VEX through legacy semantics** (`liftInstruction` in `SemBuilder.cpp`, used by the lifter instead of `liftSemantics`): a VEX mnemonic `vX` without a semantic of its own runs `X`'s semantic with
+  - operands remapped when an operand is encoded in VEX.vvvv (NDS/NDD, decided from Zydis' operand encoding): what the legacy form reads from its destination is the vvvv operand, its other operands shift up by one, and narrow results merge into the vvvv source;
+  - bits 128..255 of an XMM destination zeroed (VEX.128), while legacy SSE writes keep them;
+  - 256-bit forms (a YMM or 256-bit memory operand) run once per 128-bit half (`setLegacyMode(remap, half)`: YMM operands read the half, 256-bit memory is two 128-bit accesses, XMM-class operands such as a shift count stay whole), except a short list run once on the full width (pmovmskb, movmskps/pd, ptest, blendps/pd: their semantics work at any width) and a list refused for 256 bits (cross-half operations with their own `v` semantics, and scalar-only forms). New 256-bit operations must be checked against that list (`wideMode`).
+  - Explicit `v` semantics see YMM operands as 256-bit values; pattern letters `y` (YMM) and `w` (YMM or 256-bit memory). `fcmpMask` uses the 32 AVX predicates for VEX (imm & 31), legacy uses imm & 7.
+  - `kraftwerk-lift --list-semantics` prints the fallback mnemonics after the own ones, marked `(legacy X)`.
+- **`utils/kraftwerk-tblgen -gen-x86-semantics`** compiles the spec into C++ calls on `SemBuilder`. The grammar is in the file header. Besides `bind`/`set` it has `setif` (conditional register write that keeps the full old value, for cmpxchg/bsf) and `lanes` (a per-lane lambda with one to three inputs: `(lanes 16, $x, $y, (op 0), (op 1), (add $x, $y))`; lane results may change width, so packs and interleaves are lane maps too). Selector immediates may be computed in a semantic (`(lshr $imm, 2)`): `shuffle`/`blend`/`insertlane` evaluate constant arith trees (`evalConst`).
 - **`SemBuilder`** (`include/kraftwerk/Target/X86/SemBuilder.h`) handles x86 operand rules:
   - 32-bit writes zero-extend; 8/16-bit writes and AH..BH become `mach.insert`.
   - Memory operands are base+index*scale+disp; RIP-relative is folded to a constant.
@@ -130,7 +136,7 @@ These numbers are the bar Kraftwerk's milestones 2–4 have to beat (see docs/de
   - An XMM register operand always reads all 128 bits: Zydis' operand sizes do not say which part an instruction reads (`movhlps` reports 64 for the high half). Specs slice explicitly; writes narrower than 128 go to the low bits.
   - fs/gs-relative addresses add the segment base from the machine state.
   - Floating point goes through `arith` float ops on bitcast bit patterns (default MXCSR: round to nearest, no DAZ/FTZ, status bits not modelled). minss/maxss select on the original bits (x86 returns the second operand on NaN and ±0). cvtt*2si returns the integer indefinite value out of range, guarded so `fptosi` never sees an out-of-range input. Bit counts use the `math` dialect (lowered with MathToLLVM).
-- **Machine state** (`MachineState.h`), as function args and block args: 16 GPRs (i64), 6 flags (i1), 16 XMM (i128), fs base and gs base (i64), mem: 41 values. The C struct layout for test wrappers is `StateLayout` (416 bytes).
+- **Machine state** (`MachineState.h`), as function args and block args: 16 GPRs (i64), 6 flags (i1), 16 XMM (i128), fs base and gs base (i64), the upper halves of the 16 YMM registers (i128, `ymmh`), mem: 57 values (`kXmmIdx0`, `kSegIdx0`, `kYmmhIdx0`, `kMemIdx` name the positions). The C struct layout for test wrappers is `StateLayout` (672 bytes). Memory moved from argument 40 to 56 in session 4; lit tests that name `%argN` were updated.
 - **Lifter** (`lib/Target/X86/Lifter.cpp`):
   - Recursive descent over direct branches, then one block per leader, with the full state as block arguments; canonicalization removes the redundant ones.
   - Indirect jumps become `mach.jump_indirect`.
@@ -146,8 +152,8 @@ These numbers are the bar Kraftwerk's milestones 2–4 have to beat (see docs/de
   - A load of other memory that repeats an earlier load across stores to promoted slots reuses it (memory states are compared up to such stores, also through block arguments). Together with the removal of trivial block arguments (a register a loop passes along unchanged, which the canonicalizer keeps), this proves stack-protector checks: in `test/Inputs/more.c` every `__stack_chk_fail` call disappears except where an unknown store (atomics on `*p`) could hit the canary.
   - Without a convention, functions with calls are left alone. With one: a call returns with rsp + 8, slots below the call's rsp become `mach.undef` after it, the return address slot and the Win64 home space are reloaded, and other stack-argument slots are assumed unchanged (compiled callers never read their outgoing arguments back).
 - **State pruning** (`lib/Target/X86/PruneState.cpp`, pass `x86-prune-state{convention=sysv|win64}`; `addAbiPipeline` = prune + the stack-promotion pipeline):
-  - At `return`, only return registers (SysV rax, rdx, xmm0, xmm1; Win64 rax, xmm0), callee-saved registers (Win64 incl. rsi, rdi, xmm6-15), rsp, fs/gs bases and memory stay; the rest becomes `mach.undef`.
-  - At calls, operands other than argument registers (SysV also rax) and callee-saved registers become `mach.undef`, and the callee-saved results are replaced by the operands. Tail calls through a fixed address get the call-operand treatment.
+  - At `return`, only return registers (SysV rax, rdx, xmm0, xmm1 and the upper half of ymm0 for `__m256`; Win64 rax, xmm0), callee-saved registers (Win64 incl. rsi, rdi, xmm6-15; upper ymm halves are volatile in both conventions), rsp, fs/gs bases and memory stay; the rest becomes `mach.undef`.
+  - At calls, operands other than argument registers (SysV also rax and the upper halves of ymm0-7) and callee-saved registers become `mach.undef`, and the callee-saved results are replaced by the operands. Tail calls through a fixed address get the call-operand treatment.
   - `ConventionInfo` (in `Passes.h`) holds the register sets. `kraftwerk-difftest` keeps its own copy of the conventions on purpose: with a shared table a planted mistake (rax missing from the SysV return registers) went unnoticed.
 - **Image constants** (`lib/Target/X86/FoldImageLoads.cpp`, `createFoldImageLoadsPass(image)`): a load from a constant address in a segment that is not writable becomes the bytes there. Runs in `kraftwerk-lift -O`/`--abi`/`--promote-stack`/LLVM export and always in `kraftwerk-difftest`'s function mode.
 - **Control-flow resolution** (`lib/Target/X86/Resolve.cpp`, `liftFunctionResolved`; `kraftwerk-lift/kraftwerk-difftest --resolve`):
@@ -182,15 +188,17 @@ These numbers are the bar Kraftwerk's milestones 2–4 have to beat (see docs/de
 - `kraftwerk-opt`: mlir-opt with Kraftwerk's dialects and passes.
 - `kraftwerk-lift BINARY --func=SYM|0xADDR [-O] [--emit=mach|llvm] [--state-wrapper]`, or `--hex="48 01 d8 c3" [--base=0x1000]` for raw bytes. `--abi=sysv|win64` applies a calling convention (state pruning plus stack promotion, implies -O); `--promote-stack=none|sysv|win64 [--stack-arg-bytes=N]` adds stack promotion alone. `--resolve [--resolve-stats]` resolves control flow (with the convention of `--abi`/`--promote-stack`). `--list-semantics` prints the supported mnemonics, `--list-functions` the known function starts. `--survey-promote=CONV` also runs the `--abi` pipeline (or stack promotion alone for `none`) on every gap-free function and reports total ops and memory ops before/after and why stack promotion skipped functions. `--survey --resolve` lifts with resolution and counts tables, constant targets, constant branches and what is left (`--survey-unresolved` prints each unresolved jump with the shape of its target). `--survey` lifts every known function (or each `--func`), follows direct calls to further functions (`--survey-follow`, on by default), and prints the number of lifted instructions per executable segment and the unsupported mnemonics ranked by the number of functions they affect, with examples.
 - `kraftwerk-difftest`:
+  - **Host reference** (session 4): Unicorn 2.1.4 (QEMU 5) does not execute VEX code (256-bit and FMA forms are #UD, and even `vpaddd xmm` gave a wrong result). `--reference=host` runs the original bytes on this CPU instead: `kraftwerk_host_enter` (inline asm in the difftest) loads GPRs, flags, MXCSR = 0x1F80 and ymm0-15 from a struct and jumps to the code with the state's rsp; the return address slot holds `kReturnAddr` as in the other runs, and a page mapped there jumps to `kraftwerk_host_exit`, which saves the state. SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP during the run are caught (sigaltstack + siglongjmp, handlers only installed around the run) and make the trial *skipped*. VEX forms, and forms flagged `hostOnly` (Unicorn gets them wrong), always use it. Not available with the Windows environment or the call bridge. The upper ymm halves are random inputs and compared; Unicorn runs assume legacy code keeps them.
   - `BINARY --func=NAME[:argkinds]` lifts, JIT-compiles (MLIR ExecutionEngine) and compares registers, XMM, segment bases, stack and scratch memory against Unicorn over random states. Arg kinds: `any`, `small`, `ptr`; `nan32`/`nan64` make XMM lanes that are NaN on both sides compare equal (NaN payloads are not modelled). Calls out of the function resolve to an aborting stub. `--promote-stack=CONV` runs stack promotion first and then ignores the stack below the final rsp, which is dead. `--abi=CONV` runs the ABI pipeline and compares only the registers the convention defines at return (arguments go to rcx/rdx/r8/r9 for win64).
   - `--forms` tests about 1000 instruction forms, each followed by `ret`, and also compares the flags the instruction defines. Zydis's undefined-flags mask is used; OF of shifts and rotates is compared exactly when the count is an immediate 1 (Zydis marks it undefined for every count, so count-1 OF of rol/ror was not tested before this round), and excluded otherwise. Unicorn starts with MXCSR = 0x1F80, as a process does.
     - Encoding: Zydis' encoder with random registers, immediates and memory operands. String instructions use raw bytes.
+    - VEX forms are derived from the legacy SSE forms (`vexForms`): the `v` mnemonic with an extra vvvv source after the destination, or with the same operands, whichever encodes; then the 256-bit form (x -> y for all operands, all but the last, or all but the first; memory twice as wide or as wide). 634 derived forms plus about 230 hand-written AVX/AVX2/FMA/F16C/BMI forms (`avxForms`). `--forms` now tests about 2000 forms (3 variants: about 6000 encodings).
     - Per-form input setup (`Form::Init`): sparse sources for bit scans; rAX equal to the destination for cmpxchg; small shift counts; float lanes with conversion boundaries, ±0, ±inf and NaN; string pointers with equal runs.
   - Unicorn runs as a Haswell (so tzcnt/lzcnt are not bsf/bsr), with fs/gs bases pointing into the scratch buffer.
   - Image segments, stack and scratch are mapped at the same addresses in the host and in Unicorn, because lifted code touches real addresses.
 - `kraftwerk-flagcheck`: the flag differential test.
 
-### Tests (`test/`, 29 lit tests)
+### Tests (`test/`, 30 lit tests)
 
 - Dialect roundtrip, invalid IR, canonicalization (incl. flag conditions, concat/bitcast folds), flag folding, expansion, LLVM export (incl. vectors), token order, `mach-vectorize` (`Conversion/MachToLLVM/vectorize.mlir`).
 - Lifting from hex: cmov, sub-registers, loop + indirect jump, error messages, fs/gs, rep loops, noreturn calls, environment queries / `int 0x29` / MXCSR (`Lift/environment.test`).
@@ -202,7 +210,8 @@ These numbers are the bar Kraftwerk's milestones 2–4 have to beat (see docs/de
 - `Lift/loader.test`: loader emulation on a generated PE (API log, resolved slots, hand-over, named call, no folding without emulation, explicit stop), and the difftest in the Windows environment (bridged API call) and from a snapshot.
 - `Lift/bridge.test`: functions with calls (`test/Inputs/calls.c`) compared through the call bridge.
 - `Lift/pe.test`: a PE image built with yaml2obj from `test/Inputs/pe-small.yaml` (code in an executable section without `CNT_CODE`, a chained `.pdata` entry, a function found only through a call).
-- `Lift/forms.test`: all forms vs Unicorn.
+- `Lift/forms.test`: all forms vs Unicorn (VEX and `hostOnly` forms vs this CPU).
+- `Lift/avx.test` (REQUIRES host-avx2, a lit feature from /proc/cpuinfo): `test/Inputs/avx.c` (AVX2/FMA intrinsics and auto-vectorized loops: compares + vpmovmskb, permutes, blends, masked moves, variable shifts, widening, conversions, FMA reductions) against the host, plain and with `--abi=sysv`; IR checks for upper-half zeroing, legacy preservation, a 256-bit add split into halves, vzeroupper.
 - `Lift/functions.test`: compiles `test/Inputs/basic.c` (16 functions: loops, cmov, mul/div, 8/16-bit, SSE `paddq`/`pshufd`, memory) and checks each against Unicorn.
 - `Lift/functions-more.test`: compiles `test/Inputs/more.c` with `-fstack-protector-all` (17 functions: canary, scalar/packed FP, conversions, bit scans, atomics, vectorized `psadbw` loop, `rep movsb`, `repne scasb`) and checks each, also after stack promotion (SysV); the promoted `clz32` has no `__stack_chk_fail` call left; `--survey` reports no gaps. `Lift/functions.test` also runs promoted.
 
@@ -217,10 +226,13 @@ The system packages on this machine are built for znver4 (AVX-512 everywhere), s
 
 The remaining gaps: cpuid/xgetbv (9 functions, runtime CPU dispatch; supported since) and AVX/AVX-512 (4 functions, hand-written SIMD).
 
+Session 4 (llc, lli, llvm-objdump, FileCheck): 163518 functions (more are now found through calls), 163509 without gaps; the 9 left are AVX-512 (EVEX: zmm, mask registers, vprord/vpxord) in BLAKE3's hand-written paths.
+
 #### PE corpus (2026-11-28)
 
 - **The four protected samples** in Saturn's tests folder (`sample-low/normal/high/maximum`): 405 functions each, 287 from `.pdata` and 118 found through calls. 404 lift without gaps; the last one is a runtime-library math routine on its AVX/FMA path. The samples are layered: an entry stub touches the image pages and jumps to a second stub, which runs a loader that fixes up an encrypted data section through `VirtualProtect`/`GetProcAddress` before the runtime library starts. The protected code sits in an executable, writable section (about 2.7k lifted instructions in it per sample). More of it is reached only through indirect jumps (milestone 2) or exists only after the loader ran.
-- **Unprotected Windows binaries from ~/Games** (Qt5Core, an MSVC application exe, the Epic Online Services SDK, Wine's MinGW-built d3d11, mfc140u, d3d12SDKLayers): 139242 functions, 139016 (99.84%) without gaps. What is left: VEX/AVX (CRT math and memcpy paths, the largest group), x87 (the MinGW DLL), crc32.
+- **Unprotected Windows binaries from ~/Games** (Qt5Core, an MSVC application exe, the Epic Online Services SDK, Wine's MinGW-built d3d11, mfc140u, d3d12SDKLayers): 139242 functions, 139016 (99.84%) without gaps before session 4, 139176 (99.95%) after (Qt5Core, the EOS SDK and mfc140u have no gaps left). What is left (66 functions): x87 (56 in the MinGW d3d11, 1 in d3d12SDKLayers), pcmpistri (4, d3d12SDKLayers), AES-NI (4, the MSVC exe), one EVEX instruction (vpmullq).
+- **The four protected samples** after session 4: 405 of 405 functions each without gaps (the runtime math routine's AVX/FMA path was the last gap).
 - **Two game binaries are encrypted on disk**: their `.pdata` points into ciphertext (the survey sees `iretd`, `in`/`out` and 25k undecodable functions). They need a memory dump before static lifting means anything.
 
 #### Saturn comparison (2026-11-28)
@@ -278,9 +290,20 @@ The host CPU (x86-64) was used to settle cases where Unicorn (an older QEMU) and
 
 - `cmpxchg r32`: on success rAX is untouched and the destination is zero-extended; on failure rAX is zero-extended and the destination is untouched. Unicorn zero-extends both always.
 - `bsf/bsr r32` with a zero source leave the whole 64-bit destination unchanged. Unicorn zero-extends it.
-- `kraftwerk-difftest` compares only the low 32 bits of GPRs for those 32-bit forms (`Form::low32`).
+- `kraftwerk-difftest` compares only the low 32 bits of GPRs for those 32-bit forms (`Form::low32`). With `--reference=host` they match fully.
+- Session 4: Unicorn does not execute AVX: `vpaddd ymm` and FMA are #UD, and `vpaddd xmm0, xmm1, xmm2` returned a wrong value. VEX code is checked on the host only.
+- Session 4: Unicorn's SSSE3 phaddw/d/sw and phsubw/d/sw are wrong when both operands are the same register (3 of 80 encodings each); the host agrees with the lift, so those forms are `hostOnly`.
+- Session 4: the whole legacy form table also passes against the host (`--forms --reference=host`), an independent check of the Unicorn-based results.
 
 ### Decisions made this session (check with the user)
+
+Session 4:
+
+- **The upper YMM halves are separate state values** (16 x i128 after the segment bases), not a widening of the XMM values to i256: legacy SSE code and its lifts stay unchanged, and canonicalization drops the pass-through values.
+- **VEX forms reuse the legacy SSE semantics** through operand remapping and per-half lifting instead of being written out again; only operations without a legacy form, or whose 256-bit form is not the legacy operation per half, have `v` semantics.
+- **The host CPU is the reference for VEX code**, since Unicorn cannot run it. The difftest needs a host with AVX2/FMA/F16C/BMI2 for those forms (without them, trials fault and count as skipped).
+
+Earlier sessions:
 
 - **The `x86` dialect is deferred.** The design asks for one op per instruction form, generated from the spec. For now the spec compiles straight to `mach`/`arith` through `SemBuilder`. The `x86` dialect can be generated from the same `Sem` records once something needs instruction-level IR (VM handler matching in milestone 4).
 - **Zydis is the decoder** (system package), as planned.
@@ -298,17 +321,20 @@ The host CPU (x86-64) was used to settle cases where Unicorn (an older QEMU) and
 ### Known limitations
 
 - Not modelled yet:
-  - AVX/YMM, x87, syscall, crc32, DF=1, MXCSR (rounding mode and status bits; ldmxcsr is dropped, so code that changes the rounding mode is lifted with the default mode).
+  - x87, AVX-512/EVEX, SSE4.2 string compares (pcmpistri etc.), AES-NI, gathers (vpgather*), syscall, DF=1, MXCSR (rounding mode and status bits; ldmxcsr is dropped, so code that changes the rounding mode is lifted with the default mode).
+  - vcvtps2ph with an immediate rounding mode other than to nearest is refused.
+  - Masked moves (vmaskmov, vpmaskmov): the load reads the whole range and the store writes the old contents back into masked-off lanes, so fault suppression for masked-off lanes is not modelled (values are exact).
+  - mach-vectorize works on 128-bit halves: a 256-bit operation becomes two vector ops on the low and high state values, not one 256-bit vector op.
   - Indirect jumps that resolution cannot bound stay `mach.jump_indirect` (calls through loaded pointers, continuations shared between contexts).
 - `ret` does not read the return address; `call` assumes the callee returns to the next instruction unless the noreturn analysis says otherwise (`mach.call` returns the full state).
 - Arithmetic NaN payloads follow LLVM, not x86's propagation rules.
 - The cvtt*2si range guard cannot be observed by the JIT difftest: without it LLVM's `fptosi` is poison, but on x86 it lowers to `cvttsd2si`, which returns the indefinite value anyway. It matters once LLVM folds or optimizes.
 - The memory token lowers to an extra i1 argument in LLVM signatures.
-- Block arguments carry the full 41-value state until canonicalization prunes them, which makes canonicalization the most expensive step (about 1 ms per function).
+- Block arguments carry the full 57-value state until canonicalization prunes them, which makes canonicalization the most expensive step (about 1 ms per function). Going from 41 to 57 values cost about 18% on the ABI pipeline (Qt5Core `--survey --survey-promote=win64`: 21.8 s -> 25.8 s, first canonicalization 9.2 s -> 11.1 s; same results).
 
 ## Next steps
 
-1. **AVX** (VEX-encoded SSE forms): the largest remaining instruction gap on Windows binaries (runtime math and memcpy paths). Three-operand forms can reuse the SSE specs with a separate destination and zeroed upper bits; 256-bit forms need YMM registers in the machine state (it has 16 x i128 XMM today).
+1. **Instruction gaps left** (all small now): x87 (57 functions, mostly one MinGW DLL; needs an FPU stack model), pcmpistri/pcmpestri, AES-NI (S-box as a constant table), AVX-512 if a target needs it. The protected samples have no gaps left.
 2. **Resolution leftovers on ordinary code**: the 8 MSVC-style tables left in Qt5Core (`kraftwerk-lift --survey --resolve --survey-promote=win64 --survey-unresolved Qt5Core.dll`); jump tables in functions with unknown callee effects when no convention is given.
 3. **MBA (milestone 3)**: the SiMBA simplifiers still take strings internally (only the prover is tree-native); an `mba` dialect if slices need to live in the IR; MBA over SSE lanes (vector arith from `mach-vectorize`); opaque predicates via the prover.
 4. **Housekeeping**: a remote for Kraftwerk; a SiMBA pull request for `core-library` when the user wants it; update the private design doc (still named Heber).

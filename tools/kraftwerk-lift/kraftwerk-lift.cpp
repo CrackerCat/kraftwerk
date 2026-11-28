@@ -36,6 +36,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/Format.h"
@@ -129,8 +130,10 @@ static cl::opt<std::string> promoteStack(
     cl::value_desc("convention"));
 static cl::opt<bool> listFunctions(
     "list-functions", cl::desc("print the known function starts of BINARY"));
-static cl::opt<bool> listSemantics("list-semantics",
-                                   cl::desc("print supported mnemonics"));
+static cl::opt<bool> listSemantics(
+    "list-semantics",
+    cl::desc("print supported mnemonics: those with a semantic, then VEX "
+             "mnemonics lifted with the semantic of their legacy SSE form"));
 
 namespace {
 /// Per-mnemonic coverage counts for --survey.
@@ -422,8 +425,20 @@ int main(int argc, char **argv) {
   mlir::registerPassManagerCLOptions();
   cl::ParseCommandLineOptions(argc, argv, "Kraftwerk lifter\n");
   if (listSemantics) {
-    for (const char *const *m = kraftwerk::x86::kSupportedMnemonics; *m; ++m)
+    llvm::StringSet<> own;
+    for (const char *const *m = kraftwerk::x86::kSupportedMnemonics; *m; ++m) {
       outs() << *m << "\n";
+      own.insert(*m);
+    }
+    // VEX forms through liftInstruction's legacy fallback (some 256-bit
+    // forms of these are refused; see wideMode in SemBuilder.cpp).
+    for (unsigned i = 1; i <= ZYDIS_MNEMONIC_MAX_VALUE; ++i) {
+      StringRef name = ZydisMnemonicGetString(ZydisMnemonic(i));
+      StringRef legacy = name;
+      if (legacy.consume_front("v") && !own.contains(name) &&
+          own.contains(legacy))
+        outs() << name << " (legacy " << legacy << ")\n";
+    }
     return 0;
   }
 

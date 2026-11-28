@@ -4,6 +4,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Matchers.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Format.h"
 
 using namespace mlir;
@@ -15,7 +16,7 @@ using mach::FlagOp;
 namespace {
 
 struct RegRef {
-  enum Kind { GPR, XMM, Unsupported } kind = Unsupported;
+  enum Kind { GPR, XMM, YMM, Unsupported } kind = Unsupported;
   unsigned idx = 0, off = 0, width = 0;
 };
 
@@ -42,6 +43,11 @@ RegRef mapReg(ZydisRegister r) {
     ref.idx = ZydisRegisterGetId(r);
     ref.width = 128;
     return ref;
+  case ZYDIS_REGCLASS_YMM:
+    ref.kind = RegRef::YMM;
+    ref.idx = ZydisRegisterGetId(r);
+    ref.width = 256;
+    return ref;
   default:
     return ref;
   }
@@ -64,6 +70,25 @@ void SemBuilder::begin(uint64_t pc, const ZydisDecodedInstruction &i,
   term = Terminator();
   err.clear();
   pendingCall = Value();
+  remap = false;
+  curHalf = -1;
+  legacyWide = false;
+}
+
+bool SemBuilder::hasVvvvOperand() const {
+  for (unsigned i = 0; i < insn->operand_count_visible; ++i)
+    if (ops[i].encoding == ZYDIS_OPERAND_ENCODING_NDSNDD)
+      return true;
+  return false;
+}
+
+bool SemBuilder::hasWideOperand() const {
+  for (unsigned i = 0; i < insn->operand_count_visible; ++i)
+    if ((ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+         mapReg(ops[i].reg.value).kind == RegRef::YMM) ||
+        (ops[i].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[i].size == 256))
+      return true;
+  return false;
 }
 
 LogicalResult SemBuilder::finish() {
@@ -89,35 +114,48 @@ unsigned SemBuilder::widthOf(Value v) const {
 }
 
 unsigned SemBuilder::opWidth(unsigned i) const {
-  if (i >= insn->operand_count_visible)
+  if (i >= numOps())
     return insn->operand_width;
-  const ZydisDecodedOperand &o = ops[i];
+  const ZydisDecodedOperand &o = ops[i == 0 ? 0 : readIdx(i)];
   if (o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
     return o.imm.is_relative ? 64 : insn->operand_width;
+  if (curHalf >= 0 && o.size == 256)
+    return 128;
   return o.size;
 }
 
 bool SemBuilder::matches(StringRef pattern) const {
-  // One letter per visible operand: r GPR, x XMM, m memory, i immediate,
-  // ? anything. Separated by commas.
+  // One letter per operand: r GPR, x XMM, y YMM, m memory, i immediate,
+  // ? anything. Separated by commas. A legacy semantic run per half sees
+  // YMM operands as XMM.
   SmallVector<StringRef> parts;
   pattern.split(parts, ',');
-  if (parts.size() != insn->operand_count_visible)
+  if (parts.size() != numOps())
     return false;
   for (unsigned i = 0; i < parts.size(); ++i) {
-    const ZydisDecodedOperand &o = ops[i];
+    const ZydisDecodedOperand &o = ops[i == 0 ? 0 : readIdx(i)];
     char want = parts[i].trim().front();
     bool ok = false;
     switch (want) {
     case '?': ok = true; break;
     case 'm': ok = o.type == ZYDIS_OPERAND_TYPE_MEMORY; break;
+    case 'w':
+      ok = (o.type == ZYDIS_OPERAND_TYPE_MEMORY && o.size == 256) ||
+           (o.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            mapReg(o.reg.value).kind == RegRef::YMM);
+      break;
     case 'i': ok = o.type == ZYDIS_OPERAND_TYPE_IMMEDIATE; break;
     case 'r':
     case 'x':
-      ok = o.type == ZYDIS_OPERAND_TYPE_REGISTER &&
-           mapReg(o.reg.value).kind ==
-               (want == 'r' ? RegRef::GPR : RegRef::XMM);
+    case 'y': {
+      if (o.type != ZYDIS_OPERAND_TYPE_REGISTER)
+        break;
+      RegRef::Kind k = mapReg(o.reg.value).kind;
+      ok = want == 'r'   ? k == RegRef::GPR
+           : want == 'y' ? k == RegRef::YMM
+                         : k == RegRef::XMM || (legacyWide && k == RegRef::YMM);
       break;
+    }
     }
     if (!ok)
       return false;
@@ -129,7 +167,9 @@ bool SemBuilder::matches(StringRef pattern) const {
 // Operands
 //===----------------------------------------------------------------------===//
 
-Value SemBuilder::addr(unsigned i) {
+Value SemBuilder::addr(unsigned i) { return addrOf(readIdx(i)); }
+
+Value SemBuilder::addrOf(unsigned i) {
   const ZydisDecodedOperand &o = ops[i];
   if (o.type != ZYDIS_OPERAND_TYPE_MEMORY) {
     fail("operand is not a memory reference");
@@ -177,11 +217,12 @@ Value SemBuilder::op(unsigned i) {
   if (auto it = opCache.find(i); it != opCache.end())
     return it->second;
   Value v;
-  if (i >= insn->operand_count_visible) {
+  if (i >= numOps()) {
     fail("operand index out of range");
     return cst(0, insn->operand_width ? insn->operand_width : 64);
   }
-  const ZydisDecodedOperand &o = ops[i];
+  unsigned j = readIdx(i);
+  const ZydisDecodedOperand &o = ops[j];
   switch (o.type) {
   case ZYDIS_OPERAND_TYPE_REGISTER: {
     RegRef r = mapReg(o.reg.value);
@@ -191,6 +232,10 @@ Value SemBuilder::op(unsigned i) {
       // Always the whole register: Zydis' operand sizes do not say which
       // part an instruction reads (movhlps reports 64 for the high half).
       v = state.xmm[r.idx];
+    } else if (r.kind == RegRef::YMM) {
+      v = curHalf == 0   ? state.xmm[r.idx]
+          : curHalf == 1 ? state.ymmh[r.idx]
+                         : concatParts({state.xmm[r.idx], state.ymmh[r.idx]});
     } else {
       fail(Twine("unsupported register ") +
            ZydisRegisterGetString(o.reg.value));
@@ -199,7 +244,10 @@ Value SemBuilder::op(unsigned i) {
     break;
   }
   case ZYDIS_OPERAND_TYPE_MEMORY:
-    v = load(o.size, addr(i));
+    if (splitsMem(o))
+      v = load(128, add(addrOf(j), cst(16 * curHalf, 64)));
+    else
+      v = load(o.size, addrOf(j));
     break;
   case ZYDIS_OPERAND_TYPE_IMMEDIATE:
     if (o.imm.is_relative)
@@ -225,10 +273,55 @@ Value SemBuilder::commitReg(Reg r, unsigned off, unsigned w, Value base,
   return mach::InsertOp::create(b, loc, base.getType(), v, base, off);
 }
 
+void SemBuilder::writeVector(unsigned idx, bool ymmDst, Value v,
+                             Value mergeBase) {
+  unsigned w = widthOf(v);
+  if (w > 256 || (w > 128 && (!ymmDst || curHalf >= 0)))
+    return fail("vector write wider than the destination");
+  auto merged = [&](Value base) -> Value {
+    if (w == 128)
+      return v;
+    return mach::InsertOp::create(b, loc, base.getType(), v, base, 0);
+  };
+  if (curHalf >= 0) {
+    Value &slot = curHalf ? next.ymmh[idx] : next.xmm[idx];
+    slot = merged(mergeBase ? mergeBase : slot);
+    return;
+  }
+  if (!isVex()) {
+    // Legacy SSE: narrower writes merge, the upper ymm half is kept.
+    next.xmm[idx] = merged(next.xmm[idx]);
+    return;
+  }
+  // VEX: bits above the written width up to 255 are zeroed.
+  if (w == 256) {
+    next.xmm[idx] = slice(v, 0, 128);
+    next.ymmh[idx] = slice(v, 128, 128);
+    return;
+  }
+  next.xmm[idx] = merged(mergeBase ? mergeBase : next.xmm[idx]);
+  next.ymmh[idx] = cst(0, 128);
+}
+
+void SemBuilder::setXmm(unsigned i, Value v) { writeVector(i, false, v, {}); }
+
+void SemBuilder::zeroUpper() {
+  for (auto &h : next.ymmh)
+    h = cst(0, 128);
+}
+
+void SemBuilder::zeroAll() {
+  for (unsigned i = 0; i < kNumXMMs; ++i) {
+    next.xmm[i] = cst(0, 128);
+    next.ymmh[i] = cst(0, 128);
+  }
+}
+
 void SemBuilder::setOp(unsigned i, Value v) {
-  if (i >= insn->operand_count_visible)
+  if (i >= numOps())
     return fail("operand index out of range");
-  const ZydisDecodedOperand &o = ops[i];
+  unsigned j = writeIdx(i);
+  const ZydisDecodedOperand &o = ops[j];
   switch (o.type) {
   case ZYDIS_OPERAND_TYPE_REGISTER: {
     RegRef r = mapReg(o.reg.value);
@@ -237,21 +330,26 @@ void SemBuilder::setOp(unsigned i, Value v) {
         return fail("write width does not match register width");
       next.gpr[r.idx] =
           commitReg(Reg(r.idx), r.off, r.width, next.gpr[r.idx], v);
-    } else if (r.kind == RegRef::XMM) {
-      next.xmm[r.idx] =
-          widthOf(v) == 128
-              ? v
-              : Value(mach::InsertOp::create(b, loc, next.xmm[r.idx].getType(), v,
-                                           next.xmm[r.idx], 0));
+    } else if (r.kind == RegRef::XMM || r.kind == RegRef::YMM) {
+      // A remapped legacy semantic merges narrow results into what it
+      // reads as its destination: the vvvv source.
+      writeVector(r.idx, r.kind == RegRef::YMM, v,
+                  remap && widthOf(v) < 128 ? op(0) : Value());
     } else {
       fail("unsupported destination register");
     }
     return;
   }
   case ZYDIS_OPERAND_TYPE_MEMORY:
+    if (splitsMem(o)) {
+      if (widthOf(v) != 128)
+        return fail("store width does not match operand width");
+      store(add(addrOf(j), cst(16 * curHalf, 64)), v);
+      return;
+    }
     if (widthOf(v) != o.size)
       return fail("store width does not match operand width");
-    store(addr(i), v);
+    store(addrOf(j), v);
     return;
   default:
     fail("operand is not writable");
@@ -272,9 +370,9 @@ void SemBuilder::setReg(Reg r, unsigned w, Value v) {
 }
 
 void SemBuilder::setOpIf(unsigned i, Value c, Value v) {
-  if (i >= insn->operand_count_visible)
+  if (i >= numOps())
     return fail("operand index out of range");
-  const ZydisDecodedOperand &o = ops[i];
+  const ZydisDecodedOperand &o = ops[writeIdx(i)];
   if (o.type != ZYDIS_OPERAND_TYPE_REGISTER ||
       mapReg(o.reg.value).kind != RegRef::GPR)
     return fail("conditional write needs a GPR destination");
@@ -569,17 +667,104 @@ Value SemBuilder::lanes(unsigned lw, Value a, Value b2, LaneFn2 fn) {
     parts.push_back(fn(slice(a, off, lw), slice(b2, off, lw)));
   return concatParts(parts);
 }
+Value SemBuilder::lanes(unsigned lw, Value a, Value b2, Value c,
+                        LaneFn3 fn) {
+  if (widthOf(a) != widthOf(b2) || widthOf(a) != widthOf(c)) {
+    fail("lanes: operand widths differ");
+    return a;
+  }
+  unsigned w = widthOf(a);
+  SmallVector<Value> parts;
+  for (unsigned off = 0; off < w; off += lw)
+    parts.push_back(
+        fn(slice(a, off, lw), slice(b2, off, lw), slice(c, off, lw)));
+  return concatParts(parts);
+}
+Value SemBuilder::splat(unsigned n, Value v) {
+  return concatParts(SmallVector<Value>(n, v));
+}
+Value SemBuilder::blendv(unsigned lw, Value a, Value b2, Value mask) {
+  return lanes(lw, a, b2, mask, [&](Value x, Value y, Value m) {
+    return select(trunc(1, lshr(m, cst(lw - 1, lw))), y, x);
+  });
+}
+Value SemBuilder::maskLoad(unsigned lw, Value a, Value mask) {
+  Value v = load(widthOf(mask), a);
+  return lanes(lw, v, mask, [&](Value x, Value m) {
+    return select(trunc(1, lshr(m, cst(lw - 1, lw))), x, cst(0, lw));
+  });
+}
+void SemBuilder::maskStore(unsigned lw, Value a, Value mask, Value v) {
+  Value old = load(widthOf(mask), a);
+  store(a, lanes(lw, v, old, mask, [&](Value x, Value o, Value m) {
+          return select(trunc(1, lshr(m, cst(lw - 1, lw))), x, o);
+        }));
+}
 Value SemBuilder::hadd(unsigned lw, Value a) {
   Value r = slice(a, 0, lw);
   for (unsigned off = lw; off < widthOf(a); off += lw)
     r = add(r, slice(a, off, lw));
   return r;
 }
-static std::optional<uint64_t> constValue(Value v) {
+/// Value of `v` if it is computed from constants only (selector
+/// immediates derived in a semantic, e.g. `(lshr imm, 2)`).
+static std::optional<APInt> evalConst(Value v, unsigned depth = 0) {
   APInt c;
-  if (!matchPattern(v, m_ConstantInt(&c)))
+  if (matchPattern(v, m_ConstantInt(&c)))
+    return c;
+  Operation *op = v.getDefiningOp();
+  if (!op || depth > 16)
     return std::nullopt;
-  return c.getZExtValue();
+  SmallVector<APInt, 3> a;
+  for (Value o : op->getOperands()) {
+    auto x = evalConst(o, depth + 1);
+    if (!x)
+      return std::nullopt;
+    a.push_back(*x);
+  }
+  unsigned w = 0;
+  if (auto it = dyn_cast<IntegerType>(v.getType()))
+    w = it.getWidth();
+  else
+    return std::nullopt;
+  if (isa<arith::AndIOp>(op)) return a[0] & a[1];
+  if (isa<arith::OrIOp>(op)) return a[0] | a[1];
+  if (isa<arith::XOrIOp>(op)) return a[0] ^ a[1];
+  if (isa<arith::AddIOp>(op)) return a[0] + a[1];
+  if (isa<arith::SubIOp>(op)) return a[0] - a[1];
+  if (isa<arith::MulIOp>(op)) return a[0] * a[1];
+  if (isa<arith::ShLIOp>(op) && a[1].ult(w)) return a[0].shl(a[1]);
+  if (isa<arith::ShRUIOp>(op) && a[1].ult(w)) return a[0].lshr(a[1]);
+  if (isa<arith::ExtUIOp>(op)) return a[0].zext(w);
+  if (isa<arith::ExtSIOp>(op)) return a[0].sext(w);
+  if (isa<arith::TruncIOp>(op)) return a[0].trunc(w);
+  if (auto s = dyn_cast<mach::SliceOp>(op))
+    return a[0].extractBits(w, s.getOffset());
+  if (isa<arith::SelectOp>(op)) return a[0].isOne() ? a[1] : a[2];
+  if (auto cmp = dyn_cast<arith::CmpIOp>(op)) {
+    using P = arith::CmpIPredicate;
+    bool r;
+    switch (cmp.getPredicate()) {
+    case P::eq: r = a[0] == a[1]; break;
+    case P::ne: r = a[0] != a[1]; break;
+    case P::ult: r = a[0].ult(a[1]); break;
+    case P::ule: r = a[0].ule(a[1]); break;
+    case P::ugt: r = a[0].ugt(a[1]); break;
+    case P::uge: r = a[0].uge(a[1]); break;
+    case P::slt: r = a[0].slt(a[1]); break;
+    case P::sle: r = a[0].sle(a[1]); break;
+    case P::sgt: r = a[0].sgt(a[1]); break;
+    case P::sge: r = a[0].sge(a[1]); break;
+    }
+    return APInt(1, r);
+  }
+  return std::nullopt;
+}
+static std::optional<uint64_t> constValue(Value v) {
+  auto c = evalConst(v);
+  if (!c || c->getActiveBits() > 64)
+    return std::nullopt;
+  return c->getZExtValue();
 }
 Value SemBuilder::shuffle(unsigned lw, Value src, Value imm) {
   auto sel = constValue(imm);
@@ -639,6 +824,8 @@ Value SemBuilder::usat(unsigned w, Value a) {
 //===--- Floating point ------------------------------------------------===//
 
 static FloatType floatOf(MLIRContext *ctx, unsigned w) {
+  if (w == 16)
+    return Float16Type::get(ctx);
   return w == 32 ? FloatType(Float32Type::get(ctx))
                  : FloatType(Float64Type::get(ctx));
 }
@@ -679,6 +866,23 @@ Value SemBuilder::fsqrt(Value a) {
   Value r = math::SqrtOp::create(b, loc, x);
   return arith::BitcastOp::create(b, loc, a.getType(), r);
 }
+Value SemBuilder::fma(Value a, Value b2, Value c) {
+  unsigned w = widthOf(a);
+  if ((w != 32 && w != 64) || widthOf(b2) != w || widthOf(c) != w) {
+    fail("float operands must be 32 or 64 bits");
+    return a;
+  }
+  Type ft = floatOf(b.getContext(), w);
+  Value x = arith::BitcastOp::create(b, loc, ft, a);
+  Value y = arith::BitcastOp::create(b, loc, ft, b2);
+  Value z = arith::BitcastOp::create(b, loc, ft, c);
+  Value r = math::FmaOp::create(b, loc, x, y, z);
+  return arith::BitcastOp::create(b, loc, a.getType(), r);
+}
+Value SemBuilder::fneg(Value a) {
+  unsigned w = widthOf(a);
+  return xor_(a, cst(APInt::getSignMask(w)));
+}
 Value SemBuilder::fround(Value a) {
   unsigned w = widthOf(a);
   if (w != 32 && w != 64) {
@@ -689,6 +893,24 @@ Value SemBuilder::fround(Value a) {
   Value r = math::RoundEvenOp::create(b, loc, x);
   return arith::BitcastOp::create(b, loc, a.getType(), r);
 }
+Value SemBuilder::froundImm(Value imm, Value a) {
+  auto sel = constValue(imm);
+  unsigned w = widthOf(a);
+  if (!sel || (w != 32 && w != 64)) {
+    fail("froundImm needs a constant mode and a 32/64-bit operand");
+    return a;
+  }
+  unsigned mode = (*sel & 4) ? 0 : *sel & 3;
+  Value x = arith::BitcastOp::create(b, loc, floatOf(b.getContext(), w), a);
+  Value r;
+  switch (mode) {
+  case 0: r = math::RoundEvenOp::create(b, loc, x); break;
+  case 1: r = math::FloorOp::create(b, loc, x); break;
+  case 2: r = math::CeilOp::create(b, loc, x); break;
+  default: r = math::TruncOp::create(b, loc, x); break;
+  }
+  return arith::BitcastOp::create(b, loc, a.getType(), r);
+}
 Value SemBuilder::fcmpMask(Value imm, Value a, Value b2) {
   auto sel = constValue(imm);
   unsigned w = widthOf(a);
@@ -696,13 +918,18 @@ Value SemBuilder::fcmpMask(Value imm, Value a, Value b2) {
     fail("fcmpMask needs a constant predicate and 32/64-bit operands");
     return a;
   }
+  // The AVX predicates; legacy SSE uses the first eight (imm[2:0]). The
+  // upper sixteen differ only in signalling, which is not modelled.
   using P = arith::CmpFPredicate;
-  static const P preds[] = {P::OEQ, P::OLT, P::OLE, P::UNO,
-                            P::UNE, P::UGE, P::UGT, P::ORD};
+  static const P preds[] = {P::OEQ, P::OLT, P::OLE,         P::UNO,
+                            P::UNE, P::UGE, P::UGT,         P::ORD,
+                            P::UEQ, P::ULT, P::ULE,         P::AlwaysFalse,
+                            P::ONE, P::OGE, P::OGT,         P::AlwaysTrue};
   Type ft = floatOf(b.getContext(), w);
   Value x = arith::BitcastOp::create(b, loc, ft, a);
   Value y = arith::BitcastOp::create(b, loc, ft, b2);
-  Value c = arith::CmpFOp::create(b, loc, preds[*sel & 7], x, y);
+  unsigned k = *sel & (isVex() ? 31 : 7);
+  Value c = arith::CmpFOp::create(b, loc, preds[k & 15], x, y);
   return sext(w, c);
 }
 void SemBuilder::fcmpFlags(Value a, Value b2) {
@@ -781,10 +1008,62 @@ Value SemBuilder::fpconv(unsigned fw, Value a) {
   return arith::BitcastOp::create(b, loc, b.getIntegerType(fw), r);
 }
 
+Value SemBuilder::fpToHalf(Value imm, Value a) {
+  auto sel = constValue(imm);
+  if (!sel || widthOf(a) != 32) {
+    fail("fpToHalf needs a constant mode and a 32-bit operand");
+    return cst(0, 16);
+  }
+  if (!(*sel & 4) && (*sel & 3) != 0) {
+    fail("vcvtps2ph rounding modes other than to nearest are not modelled");
+    return cst(0, 16);
+  }
+  return fpconv(16, a);
+}
+
+Value SemBuilder::crc32c(Value crc, Value data) {
+  // One data bit at a time, lowest first.
+  Value c = crc;
+  Value poly = cst(int64_t(0x82F63B78), 32);
+  Value zero = cst(0, 32), one = cst(1, 32);
+  for (unsigned i = 0; i < widthOf(data); ++i) {
+    c = xor_(c, zext(32, slice(data, i, 1)));
+    Value lsb = slice(c, 0, 1);
+    c = xor_(arith::ShRUIOp::create(b, loc, c, one),
+             select(lsb, poly, zero));
+  }
+  return c;
+}
+
 Value SemBuilder::insertBits(Value v, Value into, unsigned off) {
   return mach::InsertOp::create(b, loc, into.getType(), v, into, off);
 }
 
+// Bit i of the mask is the k-th set bit, k = popcount(mask & (2^i - 1)):
+// pdep puts source bit k there, pext puts bit i of the source at k.
+Value SemBuilder::pdep(Value src, Value mask) {
+  unsigned w = widthOf(src);
+  Value r = cst(0, w);
+  for (unsigned i = 0; i < w; ++i) {
+    Value k = ctpop(and_(mask, cst(APInt::getLowBitsSet(w, i))));
+    Value s = and_(arith::ShRUIOp::create(b, loc, src, k), cst(1, w));
+    Value m = and_(arith::ShRUIOp::create(b, loc, mask, cst(i, w)),
+                   cst(1, w));
+    r = or_(r, arith::ShLIOp::create(b, loc, and_(s, m), cst(i, w)));
+  }
+  return r;
+}
+Value SemBuilder::pext(Value src, Value mask) {
+  unsigned w = widthOf(src);
+  Value r = cst(0, w);
+  for (unsigned i = 0; i < w; ++i) {
+    Value k = ctpop(and_(mask, cst(APInt::getLowBitsSet(w, i))));
+    Value s = and_(arith::ShRUIOp::create(b, loc, and_(src, mask), cst(i, w)),
+                   cst(1, w));
+    r = or_(r, arith::ShLIOp::create(b, loc, s, k));
+  }
+  return r;
+}
 Value SemBuilder::bit(Value a, Value index) {
   unsigned w = widthOf(a);
   Value i = and_(zext(w, trunc(std::min(w, widthOf(index)), index)),
@@ -856,4 +1135,82 @@ Value SemBuilder::rdtsc() {
   return mach::OpaqueOp::create(b, loc, b.getIntegerType(64), "rdtsc",
                                 mlir::ValueRange{});
 }
+Value SemBuilder::rdrand(unsigned opIdx) {
+  return mach::OpaqueOp::create(b, loc, b.getIntegerType(opWidth(opIdx) + 1),
+                                "rdrand", mlir::ValueRange{});
+}
+Value SemBuilder::rdseed(unsigned opIdx) {
+  return mach::OpaqueOp::create(b, loc, b.getIntegerType(opWidth(opIdx) + 1),
+                                "rdseed", mlir::ValueRange{});
+}
 } // namespace kraftwerk::x86
+
+//===----------------------------------------------------------------------===//
+// VEX forms through legacy semantics
+//===----------------------------------------------------------------------===//
+
+/// How the legacy semantic of a 256-bit VEX instruction is run: once per
+/// 128-bit half (the default: lane-wise and in-lane operations), once on
+/// the full width (semantics written for any width), or not at all (the
+/// 256-bit form is a different operation and has a semantic of its own).
+enum class WideMode { Halves, Whole, Refuse };
+
+static WideMode wideMode(StringRef legacy) {
+  static const char *const kWhole[] = {"pmovmskb", "movmskps", "movmskpd",
+                                       "ptest",    "blendps",  "blendpd"};
+  static const char *const kRefuse[] = {
+      "cvtdq2pd", "cvtps2pd", "cvtpd2ps", "cvtpd2dq", "cvttpd2dq", "shufpd",
+      "pextrb",   "pextrw",   "pextrd",   "pextrq",   "pinsrb",    "pinsrw",
+      "pinsrd",   "pinsrq",   "movd",     "movq",     "movss",     "movsd",
+      "movlps",   "movlpd",   "movhps",   "movhpd",   "movlhps",   "movhlps"};
+  if (llvm::is_contained(kWhole, legacy))
+    return WideMode::Whole;
+  if (legacy.starts_with("pmovzx") || legacy.starts_with("pmovsx") ||
+      llvm::is_contained(kRefuse, legacy))
+    return WideMode::Refuse;
+  return WideMode::Halves;
+}
+
+static std::optional<ZydisMnemonic> mnemonicNamed(StringRef name) {
+  static const llvm::StringMap<ZydisMnemonic> byName = [] {
+    llvm::StringMap<ZydisMnemonic> m;
+    for (unsigned i = 1; i <= ZYDIS_MNEMONIC_MAX_VALUE; ++i)
+      m[ZydisMnemonicGetString(ZydisMnemonic(i))] = ZydisMnemonic(i);
+    return m;
+  }();
+  auto it = byName.find(name);
+  if (it == byName.end())
+    return std::nullopt;
+  return it->second;
+}
+
+bool kraftwerk::x86::liftInstruction(SemBuilder &sb, ZydisMnemonic m) {
+  if (liftSemantics(sb, m))
+    return true;
+  if (!sb.isVex())
+    return false;
+  StringRef name = ZydisMnemonicGetString(m);
+  if (!name.consume_front("v"))
+    return false;
+  auto legacy = mnemonicNamed(name);
+  if (!legacy)
+    return false;
+  bool wide = sb.hasWideOperand();
+  WideMode mode = wide ? wideMode(name) : WideMode::Halves;
+  if (mode == WideMode::Refuse)
+    return false;
+  bool remap = sb.hasVvvvOperand();
+  if (wide && mode == WideMode::Whole) {
+    sb.setLegacyMode(remap, -1, /*whole=*/true);
+    return liftSemantics(sb, *legacy);
+  }
+  sb.setLegacyMode(remap, wide ? 0 : -1);
+  if (!liftSemantics(sb, *legacy))
+    return false;
+  if (wide) {
+    sb.setLegacyMode(remap, 1);
+    if (!liftSemantics(sb, *legacy))
+      return false;
+  }
+  return true;
+}

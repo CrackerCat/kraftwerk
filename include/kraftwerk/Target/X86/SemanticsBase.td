@@ -25,7 +25,8 @@ def lanes : SemOp<"">;   // (lanes LW, $x[, $y], A[, B], EXPR)
 
 // Operands and machine state. Reads see the state at instruction start.
 // An XMM register operand always reads all 128 bits; narrower writes go to
-// its low bits and keep the rest.
+// its low bits and keep the rest (VEX: and zero bits 128..255). A YMM
+// operand reads and writes 256 bits.
 def op    : SemOp<"op", 0, 0, "setOp">;       // (op N)
 def addr  : SemOp<"addr">;                    // (addr N): effective address
 def gpr   : SemOp<"gpr", 0, 0, "setGpr">;     // (gpr R): full 64 bits
@@ -33,6 +34,7 @@ def reg   : SemOp<"reg", 0, 0, "setReg">;     // (reg R, W)
 def acc   : SemOp<"acc", 0, 0, "setAcc">;     // (acc R): R at width of op 0
 def flag  : SemOp<"flag", 0, 0, "setFlag">;   // (flag F)
 def seg   : SemOp<"seg", 0, 0, "setSeg">;     // (seg 0) fs base, (seg 1) gs
+def xmm   : SemOp<"xmm", 0, 0, "setXmm">;     // (xmm N): implicit xmm N
 def flagof : SemOp<"flagOf">;                 // (flagof F, FOP, args...)
 def cond  : SemOp<"cond">;                    // (cond CC)
 def nextpc : SemOp<"nextPc">;
@@ -69,6 +71,8 @@ def slt  : ArithOp<"slt">;
 def bswap : ArithOp<"bswap">;
 def testbit : ArithOp<"bit">;       // (testbit V, I): i1
 def bitmask : ArithOp<"bitmask">;   // (bitmask LIKE, I): 1 << I
+def pdep : SemOp<"pdep">;           // (pdep SRC, MASK)
+def pext : SemOp<"pext">;           // (pext SRC, MASK)
 def concat : ArithOp<"concat">;     // (concat HI, LO)
 def ugt  : ArithOp<"ugt">;
 def sgt  : ArithOp<"sgt">;
@@ -86,6 +90,11 @@ def shuffle : SemOp<"shuffle">;     // (shuffle LW, SRC, IMM): see SemBuilder
 def insertlane : SemOp<"insertLane">; // (insertlane LW, DST, V, IMM)
 def blend : SemOp<"blend">;         // (blend LW, A, B, IMM)
 def fcmpmask : SemOp<"fcmpMask">;   // (fcmpmask IMM, A, B)
+def splat : SemOp<"splat">;         // (splat N, V): N copies of V
+def blendv : SemOp<"blendv">;       // (blendv LW, A, B, MASK): top bits
+def maskload : SemOp<"maskLoad">;   // (maskload LW, ADDR, MASK)
+def fma : SemOp<"fma">;             // (fma A, B, C): A*B+C, one rounding
+def fneg : SemOp<"fneg">;           // (fneg A): sign bit flipped
 // Scalar IEEE ops on 32/64-bit patterns, default MXCSR.
 def fadd : SemOp<"fadd">;
 def fsub : SemOp<"fsub">;
@@ -95,12 +104,17 @@ def fmin : SemOp<"fmin">;           // x86 minss: b unless a < b
 def fmax : SemOp<"fmax">;
 def fsqrt : SemOp<"fsqrt">;
 def fround : SemOp<"fround">;       // to integral, ties to even (MXCSR default)
+def froundimm : SemOp<"froundImm">; // (froundimm IMM, F): roundss modes
 def sitofp : SemOp<"sitofp">;       // (sitofp FW, V)
 def fptosi : SemOp<"fptosi">;       // (fptosi W, F): truncating, indefinite
-def fpconv : SemOp<"fpconv">;       // (fpconv FW, F)
+def fpconv : SemOp<"fpconv">;       // (fpconv FW, F); FW 16 = half
+def fptohalf : SemOp<"fpToHalf">;   // (fptohalf IMM, F): vcvtps2ph
+def crc32c : SemOp<"crc32c">;       // (crc32c CRC32, DATA)
 def cpuid : SemOp<"cpuid">;         // (cpuid EAX, ECX): i128 eax|ebx|ecx|edx
 def xgetbv : SemOp<"xgetbv">;       // (xgetbv ECX): i64 edx:eax
 def rdtsc : SemOp<"rdtsc">;         // (rdtsc): i64 edx:eax
+def rdrand : SemOp<"rdrand">;       // (rdrand N): CF:value at op N width
+def rdseed : SemOp<"rdseed">;
 def shcount : SemOp<"shcount">;     // (shcount C): x86-masked shift count
 def zext : SemOp<"zext">;           // (zext W, V)
 def sext : SemOp<"sext">;           // (sext W, V)
@@ -125,6 +139,9 @@ def call : StmtOp<"call">;              // (call TARGET)
 def ret : StmtOp<"ret">;                // (ret) | (ret EXTRA)
 def trap : StmtOp<"trap">;
 def fcmpflags : StmtOp<"fcmpFlags">;    // (fcmpflags A, B): ucomiss flags
+def maskstore : StmtOp<"maskStore">;    // (maskstore LW, ADDR, MASK, V)
+def zeroupper : StmtOp<"zeroUpper">;    // vzeroupper
+def zeroall : StmtOp<"zeroAll">;        // vzeroall
 
 // Symbolic arguments.
 class Reg<string n> { string Name = n; }

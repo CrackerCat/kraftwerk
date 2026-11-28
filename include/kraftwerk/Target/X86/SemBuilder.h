@@ -49,11 +49,37 @@ public:
   const std::string &error() const { return err; }
 
   //===--- Instruction shape -------------------------------------------===//
-  unsigned numOps() const { return insn->operand_count_visible; }
-  /// Operand-kind pattern, e.g. "r,m" (r GPR, x XMM, m mem, i imm, ? any).
+  //
+  // Operand indices are those of the semantic being run. For a VEX
+  // instruction lifted with the semantic of its legacy SSE form (see
+  // liftInstruction), they are mapped onto the VEX operands: the extra
+  // vvvv source is what the legacy form reads from its destination.
+  unsigned numOps() const {
+    return insn->operand_count_visible - (remap ? 1 : 0);
+  }
+  /// Operand-kind pattern, e.g. "r,m" (r GPR, x XMM, y YMM, w YMM or
+  /// 256-bit memory, m mem, i imm, ? any). Legacy semantics run for a
+  /// 256-bit VEX instruction see YMM operands as `x`.
   bool matches(llvm::StringRef pattern) const;
   unsigned opWidth(unsigned i) const;
   unsigned width() const { return insn->operand_width; }
+  bool isVex() const {
+    return insn->encoding == ZYDIS_INSTRUCTION_ENCODING_VEX;
+  }
+  /// An operand is encoded in VEX.vvvv (NDS/NDD).
+  bool hasVvvvOperand() const;
+  /// An operand is a YMM register or 256 bits of memory.
+  bool hasWideOperand() const;
+  /// Run a legacy SSE semantic for this VEX instruction: `remapVvvv` maps
+  /// the legacy operands onto the VEX ones, `half` (0 or 1, or -1 for a
+  /// 128-bit instruction or `whole`) selects the 128-bit half of 256-bit
+  /// operands; `whole` runs it once on full 256-bit operands.
+  void setLegacyMode(bool remapVvvv, int half, bool whole = false) {
+    remap = remapVvvv;
+    curHalf = half;
+    legacyWide = whole || half >= 0;
+    opCache.clear();
+  }
   uint64_t pc() const { return curPc; }
   uint64_t nextPcValue() const { return curPc + insn->length; }
 
@@ -73,6 +99,12 @@ public:
   /// 32-bit zero extension) when `c` is false. Used by cmpxchg.
   void setOpIf(unsigned i, Value c, Value v);
   void setAccIf(Reg r, Value c, Value v);
+  /// Full XMM register `i` (implicit operands such as blendv's xmm0).
+  Value xmm(unsigned i) { return state.xmm[i]; }
+  void setXmm(unsigned i, Value v);
+  /// vzeroupper / vzeroall.
+  void zeroUpper();
+  void zeroAll();
   /// fs (0) / gs (1) segment base.
   Value seg(unsigned i) { return state.seg[i]; }
   void setSeg(unsigned i, Value v) { next.seg[i] = v; }
@@ -170,6 +202,19 @@ public:
   using LaneFn2 = llvm::function_ref<Value(Value, Value)>;
   Value lanes(unsigned laneWidth, Value a, LaneFn1 fn);
   Value lanes(unsigned laneWidth, Value a, Value b2, LaneFn2 fn);
+  using LaneFn3 = llvm::function_ref<Value(Value, Value, Value)>;
+  Value lanes(unsigned laneWidth, Value a, Value b2, Value c, LaneFn3 fn);
+  /// `n` copies of `v` (broadcasts), the first in the low bits.
+  Value splat(unsigned n, Value v);
+  /// Lane i is lane i of `b2` if the top bit of lane i of `mask` is set,
+  /// else of `a` (blendvps, pblendvb).
+  Value blendv(unsigned laneWidth, Value a, Value b2, Value mask);
+  /// Masked load/store (vmaskmov, vpmaskmov): lanes whose mask lane has its
+  /// top bit set. The load reads the whole range and zeroes the other
+  /// lanes; the store writes the old contents back into the other lanes
+  /// (fault suppression for masked-off lanes is not modelled).
+  Value maskLoad(unsigned laneWidth, Value addr, Value mask);
+  void maskStore(unsigned laneWidth, Value addr, Value mask, Value v);
   /// Sum of the lanes of `a`, at lane width.
   Value hadd(unsigned laneWidth, Value a);
   /// Lane i of the result is lane `field_i(imm)` of `src`, where fields are
@@ -194,10 +239,18 @@ public:
   Value fmin(Value a, Value b2) { return farith(FArith::Min, a, b2); }
   Value fmax(Value a, Value b2) { return farith(FArith::Max, a, b2); }
   Value fsqrt(Value a);
+  /// a * b + c with a single rounding (FMA).
+  Value fma(Value a, Value b2, Value c);
+  /// Flips the sign bit of a float bit pattern (exact negation).
+  Value fneg(Value a);
   /// Round to an integral value, ties to even (the default MXCSR mode).
   Value fround(Value a);
-  /// cmpss predicate `imm & 7` (eq, lt, le, unord, neq, nlt, nle, ord) as
-  /// an all-ones / zero mask of the operand width.
+  /// roundss: mode imm[1:0] (nearest even, down, up, toward zero), or the
+  /// MXCSR mode (nearest even) if imm[2] is set. `imm` must be a constant.
+  Value froundImm(Value imm, Value a);
+  /// cmpss predicate `imm & 7` (eq, lt, le, unord, neq, nlt, nle, ord;
+  /// VEX: `imm & 31`, the 32 AVX predicates) as an all-ones / zero mask of
+  /// the operand width.
   Value fcmpMask(Value imm, Value a, Value b2);
   /// Sets ZF/PF/CF as (u)comiss does and clears OF/SF/AF.
   void fcmpFlags(Value a, Value b2);
@@ -206,14 +259,26 @@ public:
   /// Float -> `w`-bit integer, truncating; NaN and out-of-range values give
   /// the integer indefinite value 1 << (w - 1).
   Value fptosi(unsigned w, Value a);
-  /// Float width conversion (cvtss2sd / cvtsd2ss).
+  /// Float width conversion (cvtss2sd / cvtsd2ss; 16 = half precision).
   Value fpconv(unsigned fw, Value a);
+  /// vcvtps2ph: single to half precision with the rounding mode in `imm`;
+  /// only round to nearest (mode 0 or MXCSR) is supported.
+  Value fpToHalf(Value imm, Value a);
+  /// CRC-32C (Castagnoli, reflected) of `data` continuing from `crc` (i32).
+  Value crc32c(Value crc, Value data);
   /// Environment queries (mach.opaque): cpuid leaf `a`, subleaf `c` as
   /// i128 eax|ebx|ecx|edx (eax lowest); xgetbv XCR `c` and rdtsc as i64
   /// edx:eax.
   Value cpuid(Value a, Value c);
   Value xgetbv(Value c);
   Value rdtsc();
+  /// rdrand / rdseed at the width of operand `opIdx`: the value with the
+  /// success flag (CF) above it.
+  Value rdrand(unsigned opIdx);
+  Value rdseed(unsigned opIdx);
+  /// BMI2 parallel bit deposit / extract.
+  Value pdep(Value src, Value mask);
+  Value pext(Value src, Value mask);
   Value bit(Value a, Value index); // i1: bit `index` (taken modulo width)
   Value bitmask(Value like, Value index); // 1 << (index mod width)
 
@@ -230,6 +295,15 @@ public:
 
 private:
   unsigned widthOf(Value v) const;
+  /// VEX operand index for semantic operand `i` read / written.
+  unsigned readIdx(unsigned i) const { return remap ? i + 1 : i; }
+  unsigned writeIdx(unsigned i) const { return remap && i > 0 ? i + 1 : i; }
+  Value addrOf(unsigned vexIdx);
+  /// 256-bit memory operand split into halves in legacy mode.
+  bool splitsMem(const ZydisDecodedOperand &o) const {
+    return curHalf >= 0 && o.size == 256;
+  }
+  void writeVector(unsigned idx, bool ymmDst, Value v, Value mergeBase);
   Value commitReg(Reg r, unsigned off, unsigned w, Value base, Value v);
   void fail(const llvm::Twine &msg);
 
@@ -244,10 +318,19 @@ private:
   Terminator term;
   mlir::Value pendingCall;
   std::string err;
+  bool remap = false; // legacy semantic, vvvv source (see numOps)
+  int curHalf = -1;   // legacy semantic on a 256-bit instruction, per half
+  bool legacyWide = false; // legacy semantic on a 256-bit instruction
 };
 
 /// Generated from X86Semantics.td. Returns false if no semantic matches.
 bool liftSemantics(SemBuilder &sb, ZydisMnemonic mnemonic);
+
+/// liftSemantics, plus VEX instructions without a semantic of their own
+/// lifted with the semantic of their legacy SSE form: operands remapped,
+/// upper bits zeroed, and 256-bit forms of in-lane operations lifted once
+/// per 128-bit half.
+bool liftInstruction(SemBuilder &sb, ZydisMnemonic mnemonic);
 
 /// Mnemonics with at least one semantic, null-terminated (generated).
 extern const char *const kSupportedMnemonics[];

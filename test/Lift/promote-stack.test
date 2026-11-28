@@ -26,7 +26,7 @@
 # anything, so nothing changes.
 # RUN: kraftwerk-lift --hex="53 e8 02 00 00 00 5b c3 c3" --promote-stack=none | FileCheck %s --check-prefix=NOCONV
 # NOCONV: mach.call
-# NOCONV: mach.load %{{.*}}#40
+# NOCONV: mach.load %{{.*}}#56
 
 # With SysV the callee returns with rsp + 8 and does not write the saved rbx
 # slot: pop rbx gives the entry rbx. The push stays, as the callee may read

@@ -1,5 +1,6 @@
 # Every instruction form in kraftwerk-difftest's table, lifted and JIT-compiled,
-# against Unicorn on random state (defined flags included).
+# against Unicorn on random state (defined flags included); VEX forms and
+# the few forms Unicorn gets wrong run on this CPU instead.
 # RUN: kraftwerk-difftest --forms --trials=20 --variants=2 | FileCheck %s
 # CHECK-NOT: FAIL
 # CHECK: encodings tested, 0 failed

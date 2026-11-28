@@ -20,3 +20,17 @@ llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kra
 
 if getattr(config, "kraftwerk_have_simba", False):
     config.available_features.add("simba")
+
+# The difftest runs VEX code on this CPU (Unicorn cannot execute it).
+def host_cpu_flags():
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return set(line.split(":", 1)[1].split())
+    except OSError:
+        pass
+    return set()
+
+if {"avx2", "fma"} <= host_cpu_flags():
+    config.available_features.add("host-avx2")

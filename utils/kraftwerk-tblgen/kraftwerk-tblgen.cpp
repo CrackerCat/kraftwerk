@@ -16,6 +16,7 @@
 // Lane maps bind lane variables and become a C++ lambda:
 //   (lanes LW, $x, A, EXPR)             EXPR over each LW-bit lane x of A
 //   (lanes LW, $x, $y, A, B, EXPR)      ... and lane y of B
+//   (lanes LW, $x, $y, $z, A, B, C, EXPR)  ... and lane z of C
 //
 //===----------------------------------------------------------------------===//
 
@@ -149,14 +150,16 @@ private:
            join(args, ", ") + ")";
   }
 
-  /// (lanes LW, $x[, $y], A[, B], EXPR) as sb.lanes(LW, A[, B], lambda).
+  /// (lanes LW, $x[, $y[, $z]], A[, B[, C]], EXPR) as
+  /// sb.lanes(LW, A[, B[, C]], lambda).
   std::string lanes(const Record *sem, const DagInit *dag) {
     unsigned n = dag->getNumArgs();
-    if (n != 4 && n != 6)
-      PrintFatalError(sem->getLoc(), "lanes expects (LW, $x, A, EXPR) or "
-                                     "(LW, $x, $y, A, B, EXPR): " +
+    if (n != 4 && n != 6 && n != 8)
+      PrintFatalError(sem->getLoc(), "lanes expects (LW, $x, A, EXPR), "
+                                     "(LW, $x, $y, A, B, EXPR) or "
+                                     "(LW, $x, $y, $z, A, B, C, EXPR): " +
                                          dag->getAsString());
-    unsigned arity = n == 4 ? 1 : 2;
+    unsigned arity = (n - 2) / 2;
     std::string lw = arg(sem, dag, 0, "", false);
     SmallVector<std::string> inputs;
     for (unsigned i = 0; i < arity; ++i)
