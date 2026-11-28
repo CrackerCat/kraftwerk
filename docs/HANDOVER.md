@@ -1,24 +1,48 @@
-# Kraftwerk handover (2026-11-28, updated end of session 3, part 10)
+# Kraftwerk handover (2026-11-28, end of session 3)
 
-Start here in a new session. Milestone 1 is done, including the polish round: compiled, unobfuscated x86-64 functions lift to `mach`, export to LLVM and match Unicorn on random state, and 99.99% of the functions in the locally built LLVM tools and 99.84% in unprotected Windows binaries lift without gaps. Under a calling convention (`--abi=sysv|win64`: stack promotion plus state pruning) compiled functions reduce to their computation; `clz32` matches Saturn instruction for instruction after LLVM -O2, and lane-wise SSE code becomes LLVM vector code (`guarded`: 228 instructions against Saturn's 282). Milestone 2 has started: `--resolve` resolves jump tables, constant computed jumps and constant conditional branches by iterating lift and simplify, exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's project) is linked as a library and `--mba` simplifies linear MBAs exactly. `--emulate-loader` runs a PE's loader stub in Unicorn and lifts from the state it hands over. The difftest runs Windows functions in the emulated environment, from the loader hand-over or from a snapshot of the running program, with callees bridged to Unicorn. All 29 lit tests pass (2 need a SiMBA build) (`ninja -C build check-kraftwerk`, about 45 s; `Lift/forms.test` takes 30 s of that).
+Start here in a new session, then read `docs/design.md`.
+
+## Status in one paragraph
+
+Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (347 mnemonics incl. SSE up to 4.1 and scalar/packed FP) lift to the `mach` dialect, export to LLVM IR and match Unicorn on random state; 99.99% of the functions in the locally built LLVM tools and 99.84% in unprotected Windows binaries lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. 29 lit tests pass (2 need SiMBA).
+
+## Starting a new session
+
+1. The checkout is still at `/home/adam/github/heber` (the session that renamed the project ran inside it). Move it and configure a fresh build, since the CMake cache holds absolute paths:
+   ```
+   mv /home/adam/github/heber /home/adam/github/kraftwerk
+   cd /home/adam/github/kraftwerk
+   cmake -G Ninja -S . -B build -DMLIR_DIR=/home/adam/llvm/23.1.6/install/lib/cmake/mlir \
+     -DLLVM_EXTERNAL_LIT=/home/adam/llvm/23.1.6/build/bin/llvm-lit \
+     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLLVM_USE_LINKER=lld \
+     -DCMAKE_BUILD_TYPE=Release \
+     -DKRAFTWERK_SIMBA_DIR=/home/adam/github/simba-core -DZ3_DIR=/usr/lib/cmake/z3
+   ninja -C build && ninja -C build check-kraftwerk
+   ```
+   Without `-DKRAFTWERK_SIMBA_DIR` everything builds; `--mba` and the 2 SiMBA tests are then unavailable/unsupported.
+2. Claude Code keeps per-project memory under a path derived from the working directory; after the move it starts empty for the new path (nothing important was stored there).
+3. The Kraftwerk repo has no remote yet (the user has not given a URL; "public or private" is still open). SiMBA's `core-library` branch is pushed.
 
 ## Where things are
 
 | What | Where |
 | --- | --- |
-| Kraftwerk repo | `/home/adam/github/kraftwerk` (formerly Heber at `/home/adam/github/heber`; renamed 2026-11-28; branch `main`, initial commit 8a6021c, no remote yet) |
+| Kraftwerk repo | `/home/adam/github/heber`, to be moved to `/home/adam/github/kraftwerk`; branch `main`, latest commit d2afee6 (5 commits: 8a6021c initial, 92ada63 rename + loader emulation, 31ea4a5 Windows difftest + call bridge, d2afee6 unbounded tables + nonlinear MBA); no remote |
 | Design (condensed) | `docs/design.md` in this repo |
-| Design (full doc with architecture diagram) | https://claude.ai/artifact/HaHNcdfXtfwWDU4ZGqcJif (private Claude Doc) |
+| Design (full doc with architecture diagram) | https://claude.ai/artifact/HaHNcdfXtfwWDU4ZGqcJif (private Claude Doc; still says Heber) |
+| SiMBA core library | worktree `/home/adam/github/simba-core`, branch `core-library` (commits 31ac437 SiMBACore + tree API, 18ab60c algebraic prover + import), pushed to `github.com/pgarba/SiMBA-`; no pull request opened |
+| SiMBA main checkout (colleague's uncommitted work inside) | `/home/adam/saturn_21_1/saturn/build_SiMBA++/Simba-`, branch `main` |
 | Predecessor: Saturn (remill + LLVM 21 + SiMBA) | `/home/adam/saturn_21_1/saturn`, branch `fix-cfg-recovery-pointer-memory` |
-| SiMBA (public fork, GPL) | `/home/adam/saturn_21_1/saturn/build_SiMBA++/Simba-`, branch `main` |
-| SiMBA core library work | worktree `/home/adam/github/simba-core`, branch `core-library`, commit 31ac437, pushed to origin (see "MBA" below) |
 | Saturn's LLVM build | `/home/adam/saturn_21_1/saturn/build_llvm` (21.1.8, **built without MLIR**) |
 | Kraftwerk's LLVM+MLIR 23.1.6 | `/home/adam/llvm/23.1.6/{src,build,install}` (see Toolchain) |
+| Test corpora | LLVM tools in `/home/adam/llvm/23.1.6/install/bin` (ELF, symbols); Windows binaries under `/home/adam/Games` (e.g. `ea-app/drive_c/Program Files/Electronic Arts/EA Desktop/EA Desktop/Qt5Core.dll`); the four protected samples (NDA) in Saturn's `tests/` folder (see "PE corpus") |
 
 ## Rules carried over
 
 - **NDA:** the VM samples are under NDA. Never put the protector's name or sample names in commits, code, docs or test names in any public repo, Kraftwerk included. Use neutral names such as `sample-low`/`sample-high`. Private samples go in `corpus-private/`, which is gitignored.
 - Commit only when the user asks. End messages with the attribution lines the session provides.
+- The protected program prints its own name in a usage line; never write that name anywhere either.
+- Deobfuscating the protected samples' obfuscated function (the context-sensitive cloning item from session 3) was stopped and not resumed; talk to the user before picking that line of work up again.
 - The shell is zsh: use `${=VAR}` to word-split.
 - SiMBA line endings are mixed: the top-level legacy sources (LLVMParser.cpp, README.md, ...) are CRLF, newer files (MBA/, SimplifierRouter.cpp, CMakeLists.txt) LF. Keep each file's convention (edit byte-wise).
 - Saturn and SiMBA working trees hold a colleague's uncommitted work. Never commit or revert it; stage only your own hunks.
@@ -54,12 +78,12 @@ These numbers are the bar Kraftwerk's milestones 2–4 have to beat (see docs/de
   Then run `ninja -C build check-kraftwerk`.
 - System LLVM is 23.1.5; do not build Kraftwerk against it, since it has no MLIR.
 - LLVM 23 lit no longer accepts `ShTest(execute_external=True)`; Kraftwerk uses the internal shell.
-- Installed system-wide: **zydis 4.1.1** (the session-1 note said otherwise; it is there), capstone 5.0.9, unicorn 2.1.4 (C library and Python bindings), z3 is available as a package (4.16) but not installed.
+- Installed system-wide: **zydis 4.1.1**, capstone 5.0.9, unicorn 2.1.4 (C library and Python bindings), **z3 4.16** (`/usr/lib/cmake/z3`; SiMBACore is built against it).
 - `cmake/Dependencies.cmake` uses the system Zydis and falls back to fetching v4.1.1 pinned by commit. Unicorn comes from pkg-config.
 - Not available: bitwuzla (no Arch package).
-- SiMBA links a Z3 from Saturn's own deps: check `saturn/deps` or the SiMBA CMake cache before adding another copy.
+- Saturn's own SiMBA build links the Z3 in `saturn/deps/tob_libraries/z3`; Kraftwerk's SiMBACore (ExternalProject, built against LLVM 23) uses the system Z3.
 
-## What exists (milestone 1)
+## What exists
 
 ### `mach` dialect (`include/kraftwerk/Dialect/Mach/MachOps.td`)
 
@@ -138,7 +162,7 @@ These numbers are the bar Kraftwerk's milestones 2–4 have to beat (see docs/de
   - Every scalar integer op of add/sub/mul/and/or/xor and constant shifts is a candidate, in program order, so inner slices are simplified before the slices containing them. Abstraction: arithmetic under a bitwise operator is a leaf, so each slice is a linear MBA over its leaves; `x ^ -1` is bitwise not.
   - A result is used only if exact (`Construction` for linear MBAs; `Sampled` results are re-run with Z3 and must come back `Proven`) and if its rebuild needs fewer non-constant arith ops than the slice. Slices wider than 16 bits that SiMBA cannot simplify (its general route stops at 16 bits) are simplified at 16 bits (`ExprBuilder::import`) and the candidate is used only if `simba::proveEquivalent` proves it at the full width: exact algebra over conjunctions of the variables (instant for identities like `(x&y)*(x|y) + (x&~y)*(~x&y) = x*y`), then Z3 on a direct bit-vector encoding (which times out on 16+-bit nonlinear identities, hence the algebra). Negated terms rebuild as `subi`. `lshr` only with a constant in-range amount; div/rem results are dropped.
   - sample-low: 77 candidates, 2 simplified (both `~x*1234 + 47282 -> 46048 - 1234*x` in the protected section); most candidates are ordinary compiled code that is already minimal.
-- **SiMBA side (branch `core-library`, worktree above, commit 31ac437, not pushed):** a `SiMBACore` static library target (core simplifiers without `LLVMParser`/`InvariantFold`/pass/CLI; links LLVMSupport/Core/IRReader and Z3), `-DSIMBA_CORE_ONLY=ON` to build only that, the tree API `include/simba/Core.h` (`ExprBuilder`, `simplify`, `Result{status, guarantee, expr}`; strings stay internal), `tests/core_api_test.cpp` (independent evaluator), a README section. The four `cl::opt`s the router needs moved from `LLVMParser.cpp` to `CoreOptions.cpp` (the only edit to a file the colleague has uncommitted changes in; their hunks do not touch those lines). Checked: full SiMBA build against LLVM 21 (SiMBA++, LSiMBA++, SiMBAPass, mba_cli) and the CLI; 6000 dataset MBAs (`data/e1_*`, `e2_3vars`, `e3_2vars`, `e4_2vars`) all valid; core-only build against LLVM 23. SiMBA's top-level legacy sources are CRLF, the newer ones LF; edits keep each file's convention.
+- **SiMBA side (branch `core-library`, worktree above, commits 31ac437 and 18ab60c, pushed):** a `SiMBACore` static library target (core simplifiers without `LLVMParser`/`InvariantFold`/pass/CLI; links LLVMSupport/Core/IRReader and Z3), `-DSIMBA_CORE_ONLY=ON` to build only that, the tree API `include/simba/Core.h` (`ExprBuilder` incl. `import` to another width, `simplify`, `Result{status, guarantee, expr}`, `proveEquivalent` with exact algebra then Z3 on a direct bit-vector encoding; the simplifiers still exchange strings internally), `tests/core_api_test.cpp` (independent evaluator), a README section. The four `cl::opt`s the router needs moved from `LLVMParser.cpp` to `CoreOptions.cpp` (the only edit to a file the colleague has uncommitted changes in; their hunks do not touch those lines). Checked: full SiMBA build against LLVM 21 (SiMBA++, LSiMBA++, SiMBAPass, mba_cli) and the CLI; 6000 dataset MBAs (`data/e1_*`, `e2_3vars`, `e3_2vars`, `e4_2vars`) all valid; core-only build against LLVM 23. SiMBA's top-level legacy sources are CRLF, the newer ones LF; edits keep each file's convention.
 - **Loader emulation** (`lib/Emu/LoaderEmulator.cpp`, `emulateLoader`/`applyLoaderRun`; `kraftwerk-lift --emulate-loader [--stop-at=ADDR] [--emulate-log] [--emulate-anyway]`):
   - Unicorn with the image's sections mapped RWX, a stack, a TEB/PEB through gs (BeingDebugged 0, ImageBaseAddress, no module list). Every import slot and every address `GetProcAddress` returns points at a one-byte `ret` thunk; a code hook implements the API before the `ret`: LoadLibrary*/GetModuleHandle*/GetProcAddress (fake module handles and per-name thunks), VirtualProtect (recorded per page), VirtualAlloc/VirtualFree, IsDebuggerPresent/CheckRemoteDebuggerPresent and trivial queries. Any other API, an unmapped access, the entry returning or the instruction limit stops it.
   - Stop (hand-over): `--stop-at`, or the first block in a section not executed before, after at least one API call. Without a hand-over the state is not used (unless `--emulate-anyway`).
@@ -275,7 +299,7 @@ The host CPU (x86-64) was used to settle cases where Unicorn (an older QEMU) and
 
 - Not modelled yet:
   - AVX/YMM, x87, syscall, crc32, DF=1, MXCSR (rounding mode and status bits; ldmxcsr is dropped, so code that changes the rounding mode is lifted with the default mode).
-  - Jump tables: indirect jumps stay `mach.jump_indirect`.
+  - Indirect jumps that resolution cannot bound stay `mach.jump_indirect` (calls through loaded pointers, continuations shared between contexts).
 - `ret` does not read the return address; `call` assumes the callee returns to the next instruction unless the noreturn analysis says otherwise (`mach.call` returns the full state).
 - Arithmetic NaN payloads follow LLVM, not x86's propagation rules.
 - The cvtt*2si range guard cannot be observed by the JIT difftest: without it LLVM's `fptosi` is poison, but on x86 it lowers to `cvttsd2si`, which returns the indefinite value anyway. It matters once LLVM folds or optimizes.
@@ -284,9 +308,10 @@ The host CPU (x86-64) was used to settle cases where Unicorn (an older QEMU) and
 
 ## Next steps
 
-1. Optional milestone-1 leftover: AVX. VEX three-operand forms can reuse the SSE specs with a separate destination and zeroed upper YMM, which needs 256-bit vector registers in the machine state. It is the largest remaining gap on PE binaries, but mostly in runtime-library code.
-2. sample-maximum's 0x14001b9f0: context-sensitive resolution for shared code chunks (clone a chunk per entry context: stack offset and continuation), so stack promotion and target resolution see one context at a time; then the difftest from the snapshot (`--emulate-stop-at=0x14001b9f0 --emulate-args=...`) should compare instead of stopping incomplete, and the simplified code can be read (MBA, opaque predicates, dispatcher?). Milestone 2 leftovers: MSVC tables whose index goes through non-trivial block arguments; jump tables in functions with unresolved callee effects without a convention.
-3. Milestone 3 next: the SiMBA simplifiers still take strings internally (the prover is tree-native now); nonlinear MBAs at 64 bits work through the 16-bit route plus proof, constants inside bitwise operations through the semi-linear route (both checked); an `mba` dialect if slices need to live in the IR; lanes (vector arith from `mach-vectorize`).
+1. **AVX** (VEX-encoded SSE forms): the largest remaining instruction gap on Windows binaries (runtime math and memcpy paths). Three-operand forms can reuse the SSE specs with a separate destination and zeroed upper bits; 256-bit forms need YMM registers in the machine state (it has 16 x i128 XMM today).
+2. **Resolution leftovers on ordinary code**: the 8 MSVC-style tables left in Qt5Core (`kraftwerk-lift --survey --resolve --survey-promote=win64 --survey-unresolved Qt5Core.dll`); jump tables in functions with unknown callee effects when no convention is given.
+3. **MBA (milestone 3)**: the SiMBA simplifiers still take strings internally (only the prover is tree-native); an `mba` dialect if slices need to live in the IR; MBA over SSE lanes (vector arith from `mach-vectorize`); opaque predicates via the prover.
+4. **Housekeeping**: a remote for Kraftwerk; a SiMBA pull request for `core-library` when the user wants it; update the private design doc (still named Heber).
 
 ## Open questions to settle with the user
 
