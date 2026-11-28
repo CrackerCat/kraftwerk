@@ -1,15 +1,15 @@
 # fs/gs-relative addresses add the segment base, which is part of the
 # machine state (arguments 38 and 39, after the XMM registers).
-# RUN: heber-lift -O --hex="64 48 8b 04 25 28 00 00 00 c3" | FileCheck %s --check-prefix=FS
+# RUN: kraftwerk-lift -O --hex="64 48 8b 04 25 28 00 00 00 c3" | FileCheck %s --check-prefix=FS
 # FS: %[[A:.*]] = arith.addi %arg38, %c40_i64 : i64
 # FS: mach.load %arg40[%[[A]]] : i64
 
 # gs with a base register: gs base + rbx + 0x30.
-# RUN: heber-lift -O --hex="65 48 8b 43 30 c3" | FileCheck %s --check-prefix=GS
+# RUN: kraftwerk-lift -O --hex="65 48 8b 43 30 c3" | FileCheck %s --check-prefix=GS
 # GS: %[[O:.*]] = arith.addi %arg3, %c48_i64 : i64
 # GS: %[[A:.*]] = arith.addi %arg39, %[[O]] : i64
 # GS: mach.load %arg40[%[[A]]] : i64
 
 # rdfsbase/wrgsbase move between GPRs and the bases.
-# RUN: heber-lift -O --hex="f3 48 0f ae c0 f3 48 0f ae d9 c3" | FileCheck %s --check-prefix=RW
+# RUN: kraftwerk-lift -O --hex="f3 48 0f ae c0 f3 48 0f ae d9 c3" | FileCheck %s --check-prefix=RW
 # RW: return %arg38, {{.*}}, %arg1, %arg40 : {{.*}}, i64, i64, !mach.mem

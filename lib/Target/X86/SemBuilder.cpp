@@ -1,5 +1,5 @@
-#include "heber/Target/X86/SemBuilder.h"
-#include "heber/Dialect/Mach/FlagSemantics.h"
+#include "kraftwerk/Target/X86/SemBuilder.h"
+#include "kraftwerk/Dialect/Mach/FlagSemantics.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -7,8 +7,8 @@
 #include "llvm/Support/Format.h"
 
 using namespace mlir;
-using namespace heber;
-using namespace heber::x86;
+using namespace kraftwerk;
+using namespace kraftwerk::x86;
 using mach::FlagKind;
 using mach::FlagOp;
 
@@ -843,7 +843,7 @@ void SemBuilder::ret(Value extra) {
 }
 void SemBuilder::trap() { term.kind = Terminator::Trap; }
 
-namespace heber::x86 {
+namespace kraftwerk::x86 {
 Value SemBuilder::cpuid(Value a, Value c) {
   return mach::OpaqueOp::create(b, loc, b.getIntegerType(128), "cpuid",
                                 mlir::ValueRange{a, c});
@@ -856,4 +856,4 @@ Value SemBuilder::rdtsc() {
   return mach::OpaqueOp::create(b, loc, b.getIntegerType(64), "rdtsc",
                                 mlir::ValueRange{});
 }
-} // namespace heber::x86
+} // namespace kraftwerk::x86

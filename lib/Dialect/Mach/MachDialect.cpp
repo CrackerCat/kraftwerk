@@ -1,5 +1,5 @@
-#include "heber/Dialect/Mach/MachDialect.h"
-#include "heber/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Dialect/Mach/MachDialect.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
@@ -7,17 +7,17 @@
 #include "llvm/ADT/TypeSwitch.h"
 
 using namespace mlir;
-using namespace heber::mach;
+using namespace kraftwerk::mach;
 
-#include "heber/Dialect/Mach/MachOpsDialect.cpp.inc"
+#include "kraftwerk/Dialect/Mach/MachOpsDialect.cpp.inc"
 
 #define GET_TYPEDEF_CLASSES
-#include "heber/Dialect/Mach/MachOpsTypes.cpp.inc"
+#include "kraftwerk/Dialect/Mach/MachOpsTypes.cpp.inc"
 
 void MachDialect::initialize() {
   addOperations<
 #define GET_OP_LIST
-#include "heber/Dialect/Mach/MachOps.cpp.inc"
+#include "kraftwerk/Dialect/Mach/MachOps.cpp.inc"
       >();
   registerTypes();
 }
@@ -25,7 +25,7 @@ void MachDialect::initialize() {
 void MachDialect::registerTypes() {
   addTypes<
 #define GET_TYPEDEF_LIST
-#include "heber/Dialect/Mach/MachOpsTypes.cpp.inc"
+#include "kraftwerk/Dialect/Mach/MachOpsTypes.cpp.inc"
       >();
 }
 

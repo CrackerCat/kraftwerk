@@ -2,12 +2,12 @@
 # are skipped) and the entry point; code may sit in a section that is
 # executable without IMAGE_SCN_CNT_CODE.
 # RUN: yaml2obj %S/../Inputs/pe-small.yaml -o %t.exe
-# RUN: heber-lift --list-functions %t.exe | FileCheck %s --check-prefix=FUNCS
+# RUN: kraftwerk-lift --list-functions %t.exe | FileCheck %s --check-prefix=FUNCS
 # FUNCS:      0x140001000
 # FUNCS-NEXT: 0x140001010
 # FUNCS-NOT:  0x140001020
 
 # The survey follows the direct call to 0x140001030.
-# RUN: heber-lift --survey %t.exe | FileCheck %s --check-prefix=SURVEY
+# RUN: kraftwerk-lift --survey %t.exe | FileCheck %s --check-prefix=SURVEY
 # SURVEY: functions: 3 (1 found through calls), lifted without gaps: 3
 # SURVEY: 0x140001000 +0x33: 7

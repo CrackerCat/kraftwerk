@@ -1,4 +1,4 @@
-// RUN: heber-opt %s -canonicalize -split-input-file | FileCheck %s
+// RUN: kraftwerk-opt %s -canonicalize -split-input-file | FileCheck %s
 
 // CHECK-LABEL: @slice_full
 // CHECK-NEXT: return %arg0

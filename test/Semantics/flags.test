@@ -1,4 +1,4 @@
 # Differential check of mach.flag semantics: Unicorn vs evalFlag vs buildFlag.
-# RUN: heber-flagcheck --samples=200 | FileCheck %s
+# RUN: kraftwerk-flagcheck --samples=200 | FileCheck %s
 # CHECK-NOT: MISMATCH
 # CHECK: {{[0-9]+}} checks, 0 failures

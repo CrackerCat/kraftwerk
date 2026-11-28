@@ -1,5 +1,5 @@
 // Microsoft x64 calling convention (ms_abi) functions for
-// heber-difftest --abi=win64: stack arguments above the home space,
+// kraftwerk-difftest --abi=win64: stack arguments above the home space,
 // callee-saved xmm6-15 and a stack-protected buffer. See
 // test/Lift/abi.test.
 

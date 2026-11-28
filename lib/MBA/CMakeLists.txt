@@ -1,4 +1,4 @@
-add_mlir_library(HeberMBA
+add_mlir_library(KraftwerkMBA
   SimplifyMBA.cpp
 
   LINK_LIBS PUBLIC

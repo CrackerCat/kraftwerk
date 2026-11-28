@@ -1,4 +1,4 @@
-# Heber design
+# Kraftwerk design
 
 ## Goals
 
@@ -63,15 +63,15 @@ Sub-registers are never separate storage: `EAX` is `mach.slice %rax[0:32]`.
 
 ## Instruction semantics
 
-Declarative TableGen specs (`Sem` records, compiled by `heber-tblgen`) generate the `mach` lowering of each
+Declarative TableGen specs (`Sem` records, compiled by `kraftwerk-tblgen`) generate the `mach` lowering of each
 instruction; the `x86`/`a64` instruction-level ops will be generated from the same records when a pass needs them
 (deferred until VM handler matching).
 x86-64: Zydis decoder; semantics referenced from the Sail model (from ACL2 x86isa) and K x86-64 semantics.
 AArch64: decoder and semantics from Arm's machine-readable specification (ASL / Sail ARM).
-Every instruction form is differentially tested against hardware (`heber-difftest --forms`: Zydis-encoded forms,
-lifted, JIT-compiled and compared with Unicorn, flags included; `heber-flagcheck` for the flag semantics).
+Every instruction form is differentially tested against hardware (`kraftwerk-difftest --forms`: Zydis-encoded forms,
+lifted, JIT-compiled and compared with Unicorn, flags included; `kraftwerk-flagcheck` for the flag semantics).
 Where Unicorn (an older QEMU) and the manuals disagree, the host CPU decides and the difference is recorded
-(docs/HANDOVER.md). Coverage on real code is measured with `heber-lift --survey`.
+(docs/HANDOVER.md). Coverage on real code is measured with `kraftwerk-lift --survey`.
 
 ## Validation
 

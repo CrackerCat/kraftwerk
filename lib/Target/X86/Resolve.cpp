@@ -21,10 +21,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "heber/Target/X86/Resolve.h"
+#include "kraftwerk/Target/X86/Resolve.h"
 
-#include "heber/Dialect/Mach/MachOps.h"
-#include "heber/Support/BinaryImage.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Support/BinaryImage.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -38,9 +38,11 @@
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/InstrTypes.h"
 
+#include <set>
+
 using namespace mlir;
-using namespace heber;
-using namespace heber::x86;
+using namespace kraftwerk;
+using namespace kraftwerk::x86;
 using llvm::ConstantRange;
 
 namespace {
@@ -374,7 +376,7 @@ llvm::DenseSet<Block *> reachable(func::FuncOp fn) {
 struct CanonicalizeKeepCFGPass
     : PassWrapper<CanonicalizeKeepCFGPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CanonicalizeKeepCFGPass)
-  StringRef getArgument() const override { return "heber-canonicalize-keep-cfg"; }
+  StringRef getArgument() const override { return "kraftwerk-canonicalize-keep-cfg"; }
   LogicalResult initialize(MLIRContext *ctx) override {
     RewritePatternSet pats(ctx);
     for (Dialect *d : ctx->getLoadedDialects())
@@ -415,7 +417,7 @@ void addSimplify(OpPassManager &pm, const BinaryImage &image,
 
 } // namespace
 
-FailureOr<func::FuncOp> heber::x86::liftFunctionResolved(
+FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     ModuleOp module, const BinaryImage &image, uint64_t entry, StringRef name,
     const LiftOptions &options, const ResolveOptions &resolve,
     ResolveStats *stats) {
@@ -426,6 +428,7 @@ FailureOr<func::FuncOp> heber::x86::liftFunctionResolved(
   ResolveStats local;
   ResolveStats &st = stats ? *stats : local;
   Resolver resolver(image, resolve);
+  std::set<uint64_t> revokedBranches;
 
   for (unsigned iter = 0; iter < resolve.maxIterations; ++iter) {
     st.iterations = iter + 1;
@@ -453,7 +456,7 @@ FailureOr<func::FuncOp> heber::x86::liftFunctionResolved(
       if (auto br = dyn_cast<cf::CondBranchOp>(term)) {
         Block *only = constantSuccessor(br);
         if (!only || !info.condBranches.count(*at) ||
-            opts.branchTaken.count(*at))
+            opts.branchTaken.count(*at) || revokedBranches.count(*at))
           continue;
         auto dst = info.blockAddrs.find(only);
         if (dst == info.blockAddrs.end())
@@ -470,6 +473,9 @@ FailureOr<func::FuncOp> heber::x86::liftFunctionResolved(
       if (info.stubs.count(*at)) {
         for (auto &[jcc, untaken] : info.untaken)
           if (untaken == *at && opts.branchTaken.erase(jcc)) {
+            // Never decided again: a revoked decision could otherwise come
+            // back while the code that broke it is not lifted, and cycle.
+            revokedBranches.insert(jcc);
             ++st.revoked;
             changed = true;
           }

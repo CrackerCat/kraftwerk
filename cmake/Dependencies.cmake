@@ -26,16 +26,16 @@ pkg_check_modules(UNICORN REQUIRED IMPORTED_TARGET unicorn)
 # SiMBA (MBA simplifier) as a library: the SiMBACore target of a SiMBA
 # checkout with the core-library branch, built as its own CMake project
 # against the same LLVM (its build flags differ from LLVM's: exceptions,
-# Z3), then imported. Off unless -DHEBER_SIMBA_DIR=<checkout> is given.
-set(HEBER_SIMBA_DIR "" CACHE PATH "SiMBA checkout providing SiMBACore")
-set(HEBER_HAVE_SIMBA OFF)
-if(HEBER_SIMBA_DIR)
+# Z3), then imported. Off unless -DKRAFTWERK_SIMBA_DIR=<checkout> is given.
+set(KRAFTWERK_SIMBA_DIR "" CACHE PATH "SiMBA checkout providing SiMBACore")
+set(KRAFTWERK_HAVE_SIMBA OFF)
+if(KRAFTWERK_SIMBA_DIR)
   find_package(Z3 REQUIRED CONFIG)
   include(ExternalProject)
   set(SIMBA_BUILD ${CMAKE_BINARY_DIR}/simba)
   set(SIMBA_LIB ${SIMBA_BUILD}/libSiMBACore.a)
   ExternalProject_Add(simba_core
-    SOURCE_DIR ${HEBER_SIMBA_DIR}
+    SOURCE_DIR ${KRAFTWERK_SIMBA_DIR}
     BINARY_DIR ${SIMBA_BUILD}
     CMAKE_ARGS -DSIMBA_CORE_ONLY=ON -DLLVM_DIR=${LLVM_DIR} -DZ3_DIR=${Z3_DIR}
                -DCMAKE_INSTALL_PREFIX=${SIMBA_BUILD}/install
@@ -49,11 +49,11 @@ if(HEBER_SIMBA_DIR)
   add_library(SiMBA::Core STATIC IMPORTED GLOBAL)
   set_target_properties(SiMBA::Core PROPERTIES
     IMPORTED_LOCATION ${SIMBA_LIB}
-    INTERFACE_INCLUDE_DIRECTORIES ${HEBER_SIMBA_DIR}/include)
+    INTERFACE_INCLUDE_DIRECTORIES ${KRAFTWERK_SIMBA_DIR}/include)
   target_link_libraries(SiMBA::Core INTERFACE
     LLVMIRReader LLVMAsmParser LLVMBitReader LLVMCore LLVMSupport z3::libz3)
   add_dependencies(SiMBA::Core simba_core)
-  set(HEBER_HAVE_SIMBA ON)
-  add_compile_definitions(HEBER_HAVE_SIMBA)
-  message(STATUS "SiMBA: ${HEBER_SIMBA_DIR}")
+  set(KRAFTWERK_HAVE_SIMBA ON)
+  add_compile_definitions(KRAFTWERK_HAVE_SIMBA)
+  message(STATUS "SiMBA: ${KRAFTWERK_SIMBA_DIR}")
 endif()

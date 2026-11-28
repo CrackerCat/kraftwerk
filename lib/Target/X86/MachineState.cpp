@@ -1,10 +1,10 @@
-#include "heber/Target/X86/MachineState.h"
+#include "kraftwerk/Target/X86/MachineState.h"
 
 #include "mlir/IR/BuiltinTypes.h"
 
 using namespace mlir;
 
-namespace heber::x86 {
+namespace kraftwerk::x86 {
 
 const char *regName(Reg r) {
   static const char *names[] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp",
@@ -59,4 +59,4 @@ SmallVector<Type> MachineState::types(MLIRContext *ctx) {
   return out;
 }
 
-} // namespace heber::x86
+} // namespace kraftwerk::x86

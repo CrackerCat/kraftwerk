@@ -1,5 +1,5 @@
 // REQUIRES: simba
-// RUN: heber-opt %s -mba-simplify -canonicalize -split-input-file | FileCheck %s
+// RUN: kraftwerk-opt %s -mba-simplify -canonicalize -split-input-file | FileCheck %s
 
 // Nested linear MBAs, simplified bottom-up: the inner sum is abstracted as a
 // variable under the bitwise operators of the outer one.

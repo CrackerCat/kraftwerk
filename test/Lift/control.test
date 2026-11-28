@@ -2,7 +2,7 @@
 #   1000: 48 ff cf    dec rdi
 #   1003: 75 fb       jnz 1000
 #   1005: ff e0       jmp rax
-# RUN: heber-lift --hex="48 ff cf 75 fb ff e0" -O | FileCheck %s
+# RUN: kraftwerk-lift --hex="48 ff cf 75 fb ff e0" -O | FileCheck %s
 
 # CHECK: cf.br ^[[LOOP:bb[0-9]+]](
 # CHECK: ^[[LOOP]](

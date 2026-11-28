@@ -1,5 +1,5 @@
-#include "heber/Conversion/Passes.h"
-#include "heber/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -17,14 +17,14 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/Support/raw_ostream.h"
 
-namespace heber {
+namespace kraftwerk {
 #define GEN_PASS_DEF_CONVERTMACHTOLLVM
-#include "heber/Conversion/Passes.h.inc"
-} // namespace heber
+#include "kraftwerk/Conversion/Passes.h.inc"
+} // namespace kraftwerk
 
 using namespace mlir;
-using namespace heber;
-using namespace heber::mach;
+using namespace kraftwerk;
+using namespace kraftwerk::mach;
 
 namespace {
 
@@ -96,7 +96,7 @@ struct JumpIndirectLowering : ConvertOpToLLVMPattern<JumpIndirectOp> {
     auto fnTy = LLVM::LLVMFunctionType::get(
         LLVM::LLVMVoidType::get(ctx), {IntegerType::get(ctx, 64)},
         /*isVarArg=*/true);
-    auto fn = getOrDeclare(rewriter, op, "__heber_jump_indirect", fnTy);
+    auto fn = getOrDeclare(rewriter, op, "__kraftwerk_jump_indirect", fnTy);
     SmallVector<Value> args{adaptor.getTarget()};
     llvm::append_range(args, adaptor.getState());
     LLVM::CallOp::create(rewriter, op.getLoc(), fn, args);
@@ -134,7 +134,7 @@ struct OpaqueLowering : ConvertOpToLLVMPattern<OpaqueOp> {
                   ConversionPatternRewriter &rewriter) const override {
     SmallVector<Type> argTys(adaptor.getArgs().getTypes());
     auto fnTy = LLVM::LLVMFunctionType::get(op.getType(), argTys);
-    auto fn = getOrDeclare(rewriter, op, ("__heber_" + op.getKind()).str(),
+    auto fn = getOrDeclare(rewriter, op, ("__kraftwerk_" + op.getKind()).str(),
                            fnTy);
     rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, fn, adaptor.getArgs());
     return success();
@@ -173,7 +173,7 @@ struct CallLowering : ConvertOpToLLVMPattern<CallOp> {
                                       : LLVM::LLVMStructType::getLiteral(
                                             ctx, resTys);
     auto fnTy = LLVM::LLVMFunctionType::get(retTy, argTys);
-    std::string name = "__heber_call" + mangle(resTys) + ".from" +
+    std::string name = "__kraftwerk_call" + mangle(resTys) + ".from" +
                        mangle(argTys);
     auto fn = getOrDeclare(rewriter, op, name, fnTy);
     auto call = LLVM::CallOp::create(rewriter, op.getLoc(), fn, args);
@@ -255,7 +255,7 @@ LogicalResult verifyTokenOrder(Operation *root) {
 }
 
 struct ConvertMachToLLVMPass
-    : heber::impl::ConvertMachToLLVMBase<ConvertMachToLLVMPass> {
+    : kraftwerk::impl::ConvertMachToLLVMBase<ConvertMachToLLVMPass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
     MLIRContext *ctx = &getContext();

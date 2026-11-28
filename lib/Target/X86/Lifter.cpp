@@ -10,9 +10,9 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "heber/Target/X86/Lifter.h"
-#include "heber/Target/X86/MachineState.h"
-#include "heber/Target/X86/SemBuilder.h"
+#include "kraftwerk/Target/X86/Lifter.h"
+#include "kraftwerk/Target/X86/MachineState.h"
+#include "kraftwerk/Target/X86/SemBuilder.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -27,8 +27,8 @@
 #include <set>
 
 using namespace mlir;
-using namespace heber;
-using namespace heber::x86;
+using namespace kraftwerk;
+using namespace kraftwerk::x86;
 
 namespace {
 
@@ -297,7 +297,7 @@ FailureOr<func::FuncOp> FunctionLifter::lift(uint64_t entry, StringRef name) {
   b.setInsertionPointToEnd(module.getBody());
   auto fn = func::FuncOp::create(b, locFor(entry), name,
                                  b.getFunctionType(stateTypes, stateTypes));
-  fn->setAttr("heber.entry", b.getI64IntegerAttr(int64_t(entry)));
+  fn->setAttr("kraftwerk.entry", b.getI64IntegerAttr(int64_t(entry)));
   Block *entryBlock = fn.addEntryBlock();
 
   SmallVector<Location> argLocs(stateTypes.size(), fn.getLoc());
@@ -554,7 +554,7 @@ void emitStateWrapper(ModuleOp module, func::FuncOp fn) {
 
 } // namespace
 
-FailureOr<func::FuncOp> heber::x86::liftFunction(ModuleOp module,
+FailureOr<func::FuncOp> kraftwerk::x86::liftFunction(ModuleOp module,
                                                  const BinaryImage &image,
                                                  uint64_t entry,
                                                  StringRef name,
@@ -592,7 +592,7 @@ FailureOr<func::FuncOp> heber::x86::liftFunction(ModuleOp module,
     if (!slot)
       return;
     if (auto imp = image.importAt(*slot))
-      op->setAttr("heber.import", StringAttr::get(op->getContext(), *imp));
+      op->setAttr("kraftwerk.import", StringAttr::get(op->getContext(), *imp));
   });
   if (options.emitStateWrapper)
     emitStateWrapper(module, *fn);

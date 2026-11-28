@@ -1,8 +1,8 @@
-// RUN: heber-opt %s -convert-mach-to-llvm | FileCheck %s
-// RUN: heber-opt %s -convert-mach-to-llvm | mlir-translate -mlir-to-llvmir | FileCheck %s --check-prefix=IR
+// RUN: kraftwerk-opt %s -convert-mach-to-llvm | FileCheck %s
+// RUN: kraftwerk-opt %s -convert-mach-to-llvm | mlir-translate -mlir-to-llvmir | FileCheck %s --check-prefix=IR
 
-// CHECK-DAG: llvm.func @__heber_jump_indirect(i64, ...)
-// CHECK-DAG: llvm.func @__heber_call.i64.i1.from.i64.i64.i1(i64, i64, i1) -> !llvm.struct<(i64, i1)>
+// CHECK-DAG: llvm.func @__kraftwerk_jump_indirect(i64, ...)
+// CHECK-DAG: llvm.func @__kraftwerk_call.i64.i1.from.i64.i64.i1(i64, i64, i1) -> !llvm.struct<(i64, i1)>
 
 // CHECK-LABEL: llvm.func @block
 // CHECK-SAME: (%{{.*}}: i64, %[[M:.*]]: i1, %[[P:.*]]: i64)
@@ -23,9 +23,9 @@ func.func @block(%rax: i64, %m: !mach.mem, %p: i64) -> (i64, !mach.mem) {
 
 // CHECK-LABEL: llvm.func @exit
 func.func @exit(%t: i64, %rax: i64, %m: !mach.mem) {
-  // CHECK: llvm.call @__heber_call.i64.i1.from.i64.i64.i1
+  // CHECK: llvm.call @__kraftwerk_call.i64.i1.from.i64.i64.i1
   %r, %m1 = mach.call %t(%rax, %m) : (i64, !mach.mem) -> (i64, !mach.mem)
-  // CHECK: llvm.call @__heber_jump_indirect(%{{.*}}, %{{.*}}, %{{.*}}) vararg
+  // CHECK: llvm.call @__kraftwerk_jump_indirect(%{{.*}}, %{{.*}}, %{{.*}}) vararg
   // CHECK-NEXT: llvm.unreachable
   mach.jump_indirect %t(%r, %m1 : i64, !mach.mem)
 }

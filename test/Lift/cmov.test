@@ -1,8 +1,8 @@
 # mov rax, rdi; sub rax, rsi; cmovl rax, rsi; ret
-# RUN: heber-lift --hex="48 89 f8 48 29 f0 48 0f 4c c6 c3" -O | FileCheck %s
+# RUN: kraftwerk-lift --hex="48 89 f8 48 29 f0 48 0f 4c c6 c3" -O | FileCheck %s
 
 # CHECK: func.func @sub_1000(
-# CHECK-SAME: attributes {heber.entry = 4096 : i64}
+# CHECK-SAME: attributes {kraftwerk.entry = 4096 : i64}
 # CHECK-DAG: %[[D:.*]] = arith.subi %arg7, %arg6 : i64
 # CHECK-DAG: %[[L:.*]] = arith.cmpi slt, %arg7, %arg6 : i64
 # CHECK: %[[R:.*]] = arith.select %[[L]], %arg6, %[[D]] : i64

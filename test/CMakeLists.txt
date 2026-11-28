@@ -5,9 +5,9 @@ configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.cfg.py
 )
 
-set(HEBER_TEST_DEPENDS heber-opt heber-flagcheck heber-lift heber-difftest)
+set(KRAFTWERK_TEST_DEPENDS kraftwerk-opt kraftwerk-flagcheck kraftwerk-lift kraftwerk-difftest)
 
-add_lit_testsuite(check-heber "Running the Heber regression tests"
+add_lit_testsuite(check-kraftwerk "Running the Kraftwerk regression tests"
   ${CMAKE_CURRENT_BINARY_DIR}
-  DEPENDS ${HEBER_TEST_DEPENDS}
+  DEPENDS ${KRAFTWERK_TEST_DEPENDS}
 )

@@ -1,4 +1,4 @@
-// RUN: heber-opt %s | heber-opt | FileCheck %s
+// RUN: kraftwerk-opt %s | kraftwerk-opt | FileCheck %s
 
 // CHECK-LABEL: func.func @views
 func.func @views(%rax: i64, %v: i8) -> (i32, i64) {

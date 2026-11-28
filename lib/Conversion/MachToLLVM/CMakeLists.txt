@@ -1,13 +1,13 @@
-add_mlir_conversion_library(HeberMachToLLVM
+add_mlir_conversion_library(KraftwerkMachToLLVM
   MachExpand.cpp
   MachVectorize.cpp
   MachToLLVM.cpp
 
   DEPENDS
-  HeberConversionPassIncGen
+  KraftwerkConversionPassIncGen
 
   LINK_LIBS PUBLIC
-  HeberMach
+  KraftwerkMach
   MLIRArithDialect
   MLIRArithToLLVM
   MLIRControlFlowToLLVM

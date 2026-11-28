@@ -1,4 +1,4 @@
-#include "heber/Support/BinaryImage.h"
+#include "kraftwerk/Support/BinaryImage.h"
 
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/ELFObjectFile.h"
@@ -16,7 +16,7 @@
 using namespace llvm;
 using namespace llvm::object;
 
-namespace heber {
+namespace kraftwerk {
 
 static void addSection(BinaryImage::Segment &seg, const SectionRef &sec) {
   seg.addr = sec.getAddress();
@@ -208,6 +208,10 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
           (void)errorToBool(sym.getOrdinal(ord));
           n = (dll + "!#" + Twine(ord)).str();
         }
+        StringRef fn = StringRef(n).rsplit('!').second;
+        if (fn == "VirtualProtect" || fn == "VirtualProtectEx" ||
+            fn == "NtProtectVirtualMemory" || fn == "ZwProtectVirtualMemory")
+          img.mayProtect = true;
         img.imports[slot] = n;
         slot += coff->getBytesInAddress();
       }
@@ -298,10 +302,33 @@ std::optional<std::string> BinaryImage::importAt(uint64_t addr) const {
 
 ArrayRef<uint8_t> BinaryImage::readOnlyBytes(uint64_t addr,
                                              size_t size) const {
+  if (mayProtect)
+    return {};
   const Segment *s = segmentFor(addr);
   if (!s || s->writable || addr - s->addr + size > s->bytes.size())
     return {};
+  // Import slots (8 bytes) are filled by the loader.
+  auto it = imports.upper_bound(addr + size - 1);
+  if (it != imports.begin() && std::prev(it)->first + 8 > addr)
+    return {};
   return ArrayRef<uint8_t>(s->bytes).slice(addr - s->addr, size);
+}
+
+void BinaryImage::writeBytes(uint64_t addr, ArrayRef<uint8_t> bytes) {
+  for (Segment &s : segs) {
+    uint64_t lo = std::max(addr, s.addr);
+    uint64_t hi = std::min(addr + bytes.size(), s.addr + s.bytes.size());
+    if (lo >= hi)
+      continue;
+    std::copy(bytes.begin() + (lo - addr), bytes.begin() + (hi - addr),
+              s.bytes.begin() + (lo - s.addr));
+  }
+}
+
+void BinaryImage::markWritable(uint64_t addr, uint64_t size) {
+  for (Segment &s : segs)
+    if (addr < s.addr + s.bytes.size() && s.addr < addr + size)
+      s.writable = true;
 }
 
 bool BinaryImage::isExecutable(uint64_t addr) const {
@@ -324,4 +351,4 @@ std::optional<std::string> BinaryImage::symbolAt(uint64_t addr) const {
   return std::nullopt;
 }
 
-} // namespace heber
+} // namespace kraftwerk

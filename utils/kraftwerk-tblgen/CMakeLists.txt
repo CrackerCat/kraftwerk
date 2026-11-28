@@ -1,0 +1,5 @@
+set(LLVM_LINK_COMPONENTS Support TableGen)
+add_llvm_executable(kraftwerk-tblgen kraftwerk-tblgen.cpp)
+llvm_update_compile_flags(kraftwerk-tblgen)
+set(KRAFTWERK_TABLEGEN_EXE $<TARGET_FILE:kraftwerk-tblgen> CACHE INTERNAL "")
+set(KRAFTWERK_TABLEGEN_TARGET kraftwerk-tblgen CACHE INTERNAL "")

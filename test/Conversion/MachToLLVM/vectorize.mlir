@@ -1,4 +1,4 @@
-// RUN: heber-opt %s -mach-vectorize -canonicalize -split-input-file | FileCheck %s
+// RUN: kraftwerk-opt %s -mach-vectorize -canonicalize -split-input-file | FileCheck %s
 
 // Lane-wise add (paddd).
 // CHECK-LABEL: @add_lanes

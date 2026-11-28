@@ -1,5 +1,5 @@
-# Every instruction form in heber-difftest's table, lifted and JIT-compiled,
+# Every instruction form in kraftwerk-difftest's table, lifted and JIT-compiled,
 # against Unicorn on random state (defined flags included).
-# RUN: heber-difftest --forms --trials=20 --variants=2 | FileCheck %s
+# RUN: kraftwerk-difftest --forms --trials=20 --variants=2 | FileCheck %s
 # CHECK-NOT: FAIL
 # CHECK: encodings tested, 0 failed

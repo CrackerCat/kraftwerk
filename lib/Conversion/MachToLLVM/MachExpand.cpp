@@ -1,18 +1,18 @@
-#include "heber/Conversion/Passes.h"
-#include "heber/Dialect/Mach/FlagSemantics.h"
-#include "heber/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Dialect/Mach/FlagSemantics.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
-namespace heber {
+namespace kraftwerk {
 #define GEN_PASS_DEF_MACHEXPAND
-#include "heber/Conversion/Passes.h.inc"
-} // namespace heber
+#include "kraftwerk/Conversion/Passes.h.inc"
+} // namespace kraftwerk
 
 using namespace mlir;
-using namespace heber;
-using namespace heber::mach;
+using namespace kraftwerk;
+using namespace kraftwerk::mach;
 
 namespace {
 
@@ -99,7 +99,7 @@ struct ExpandFlag : OpRewritePattern<FlagOpOp> {
   }
 };
 
-struct MachExpandPass : heber::impl::MachExpandBase<MachExpandPass> {
+struct MachExpandPass : kraftwerk::impl::MachExpandBase<MachExpandPass> {
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
     populateMachExpandPatterns(patterns);
@@ -114,6 +114,6 @@ struct MachExpandPass : heber::impl::MachExpandBase<MachExpandPass> {
 
 } // namespace
 
-void heber::populateMachExpandPatterns(RewritePatternSet &patterns) {
+void kraftwerk::populateMachExpandPatterns(RewritePatternSet &patterns) {
   patterns.add<ExpandSlice, ExpandInsert, ExpandConcat, ExpandFlag>(patterns.getContext());
 }

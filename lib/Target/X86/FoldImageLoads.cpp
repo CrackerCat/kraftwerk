@@ -1,6 +1,6 @@
 //===- FoldImageLoads.cpp - Constant data from the binary -----------------===//
 //
-// heber-fold-image-loads replaces a mach.load whose address is a constant in
+// kraftwerk-fold-image-loads replaces a mach.load whose address is a constant in
 // a segment that is not writable by the bytes stored there: constant pools,
 // string literals, lookup tables. A write to such a segment would fault, so
 // the value cannot have changed. Writable data (.data, the GOT, PE sections
@@ -8,10 +8,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "heber/Target/X86/Passes.h"
+#include "kraftwerk/Target/X86/Passes.h"
 
-#include "heber/Dialect/Mach/MachOps.h"
-#include "heber/Support/BinaryImage.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Support/BinaryImage.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -19,7 +19,7 @@
 #include "mlir/Pass/Pass.h"
 
 using namespace mlir;
-using namespace heber;
+using namespace kraftwerk;
 
 namespace {
 
@@ -29,7 +29,7 @@ struct FoldImageLoadsPass
 
   explicit FoldImageLoadsPass(const BinaryImage &image) : image(image) {}
 
-  StringRef getArgument() const override { return "heber-fold-image-loads"; }
+  StringRef getArgument() const override { return "kraftwerk-fold-image-loads"; }
   StringRef getDescription() const override {
     return "Fold loads from read-only segments of the lifted binary";
   }
@@ -65,6 +65,6 @@ struct FoldImageLoadsPass
 } // namespace
 
 std::unique_ptr<Pass>
-heber::x86::createFoldImageLoadsPass(const BinaryImage &image) {
+kraftwerk::x86::createFoldImageLoadsPass(const BinaryImage &image) {
   return std::make_unique<FoldImageLoadsPass>(image);
 }

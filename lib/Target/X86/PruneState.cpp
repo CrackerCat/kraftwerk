@@ -16,14 +16,14 @@
 //   this function's caller.
 //
 // The lifted function then implements only the convention's contract:
-// heber-difftest --abi compares just those registers.
+// kraftwerk-difftest --abi compares just those registers.
 //
 //===----------------------------------------------------------------------===//
 
-#include "heber/Target/X86/Passes.h"
+#include "kraftwerk/Target/X86/Passes.h"
 
-#include "heber/Dialect/Mach/MachOps.h"
-#include "heber/Target/X86/MachineState.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Target/X86/MachineState.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -33,8 +33,8 @@
 #include "llvm/ADT/BitVector.h"
 
 using namespace mlir;
-using namespace heber;
-using namespace heber::x86;
+using namespace kraftwerk;
+using namespace kraftwerk::x86;
 
 namespace {
 
@@ -48,7 +48,7 @@ unsigned xmm(unsigned i) { return kXmm0 + i; }
 
 } // namespace
 
-ConventionInfo heber::x86::conventionInfo(Convention c) {
+ConventionInfo kraftwerk::x86::conventionInfo(Convention c) {
   ConventionInfo info;
   info.calleeSaved.resize(kNumStateValues);
   info.returned.resize(kNumStateValues);
@@ -161,10 +161,10 @@ struct PruneStatePass
 
 } // namespace
 
-std::unique_ptr<Pass> heber::x86::createPruneStatePass(Convention c) {
+std::unique_ptr<Pass> kraftwerk::x86::createPruneStatePass(Convention c) {
   return std::make_unique<PruneStatePass>(c);
 }
 
-void heber::x86::registerPruneStatePass() {
+void kraftwerk::x86::registerPruneStatePass() {
   PassRegistration<PruneStatePass>();
 }

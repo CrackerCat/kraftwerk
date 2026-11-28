@@ -1,4 +1,4 @@
 set(LLVM_LINK_COMPONENTS Object Support)
-add_mlir_library(HeberSupport
+add_mlir_library(KraftwerkSupport
   BinaryImage.cpp
   )

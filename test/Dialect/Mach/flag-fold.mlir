@@ -1,4 +1,4 @@
-// RUN: heber-opt %s -canonicalize | FileCheck %s
+// RUN: kraftwerk-opt %s -canonicalize | FileCheck %s
 
 // Constant flag evaluation against known x86 results.
 // CHECK-LABEL: @fold

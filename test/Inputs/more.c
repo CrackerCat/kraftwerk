@@ -1,4 +1,4 @@
-// Functions for heber-difftest: stack protector (fs-relative canary),
+// Functions for kraftwerk-difftest: stack protector (fs-relative canary),
 // scalar and packed floating point, bit scans, atomics, SSE integer code and
 // string instructions. Built with -O2 -fstack-protector-all; see
 // test/Lift/functions-more.test.

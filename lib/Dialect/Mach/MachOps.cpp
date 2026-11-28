@@ -1,5 +1,5 @@
-#include "heber/Dialect/Mach/MachOps.h"
-#include "heber/Dialect/Mach/FlagSemantics.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Dialect/Mach/FlagSemantics.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
@@ -8,12 +8,12 @@
 #include "mlir/IR/PatternMatch.h"
 
 using namespace mlir;
-using namespace heber::mach;
+using namespace kraftwerk::mach;
 
-#include "heber/Dialect/Mach/MachEnums.cpp.inc"
+#include "kraftwerk/Dialect/Mach/MachEnums.cpp.inc"
 
 #define GET_OP_CLASSES
-#include "heber/Dialect/Mach/MachOps.cpp.inc"
+#include "kraftwerk/Dialect/Mach/MachOps.cpp.inc"
 
 static unsigned widthOf(Type t) { return cast<IntegerType>(t).getWidth(); }
 
@@ -297,7 +297,7 @@ LogicalResult StoreOp::verify() {
 // Rewrites flags (and the condition-code combinations of them) whose
 // meaning is a plain integer comparison into arith.cmpi. Each rewrite is a
 // standard identity of the flag definitions in FlagSemantics.cpp, which
-// heber-flagcheck validates against hardware.
+// kraftwerk-flagcheck validates against hardware.
 //===----------------------------------------------------------------------===//
 
 namespace {

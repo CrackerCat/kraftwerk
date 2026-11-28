@@ -45,10 +45,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "heber/Target/X86/Passes.h"
+#include "kraftwerk/Target/X86/Passes.h"
 
-#include "heber/Dialect/Mach/MachOps.h"
-#include "heber/Target/X86/MachineState.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Target/X86/MachineState.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -68,10 +68,10 @@
 #include <map>
 
 using namespace mlir;
-using namespace heber;
-using namespace heber::x86;
+using namespace kraftwerk;
+using namespace kraftwerk::x86;
 
-std::optional<Convention> heber::x86::parseConvention(StringRef s) {
+std::optional<Convention> kraftwerk::x86::parseConvention(StringRef s) {
   if (s == "none")
     return Convention::None;
   if (s == "sysv")
@@ -726,11 +726,11 @@ struct PromoteStackPass
 } // namespace
 
 std::unique_ptr<Pass>
-heber::x86::createPromoteStackPass(const PromoteStackOptions &options) {
+kraftwerk::x86::createPromoteStackPass(const PromoteStackOptions &options) {
   return std::make_unique<PromoteStackPass>(options);
 }
 
-void heber::x86::addPromoteStackPipeline(OpPassManager &pm,
+void kraftwerk::x86::addPromoteStackPipeline(OpPassManager &pm,
                                          const PromoteStackOptions &options) {
   for (int round = 0; round < 2; ++round) {
     pm.addPass(createCanonicalizerPass());
@@ -741,7 +741,7 @@ void heber::x86::addPromoteStackPipeline(OpPassManager &pm,
   pm.addPass(createCSEPass());
 }
 
-void heber::x86::addAbiPipeline(OpPassManager &pm,
+void kraftwerk::x86::addAbiPipeline(OpPassManager &pm,
                                 const PromoteStackOptions &options) {
   pm.addPass(createCanonicalizerPass());
   pm.addPass(createCSEPass());
@@ -749,7 +749,7 @@ void heber::x86::addAbiPipeline(OpPassManager &pm,
   addPromoteStackPipeline(pm, options);
 }
 
-void heber::x86::registerX86Passes() {
+void kraftwerk::x86::registerX86Passes() {
   PassRegistration<PromoteStackPass>();
   registerPruneStatePass();
 }

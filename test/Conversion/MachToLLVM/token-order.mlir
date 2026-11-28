@@ -1,4 +1,4 @@
-// RUN: heber-opt %s -convert-mach-to-llvm -split-input-file -verify-diagnostics
+// RUN: kraftwerk-opt %s -convert-mach-to-llvm -split-input-file -verify-diagnostics
 
 func.func @load_after_store(%m: !mach.mem, %p: i64, %v: i32) -> (i32, !mach.mem) {
   // expected-note @+1 {{replacing store}}

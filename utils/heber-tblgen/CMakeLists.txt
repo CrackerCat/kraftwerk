@@ -1,5 +1,0 @@
-set(LLVM_LINK_COMPONENTS Support TableGen)
-add_llvm_executable(heber-tblgen heber-tblgen.cpp)
-llvm_update_compile_flags(heber-tblgen)
-set(HEBER_TABLEGEN_EXE $<TARGET_FILE:heber-tblgen> CACHE INTERNAL "")
-set(HEBER_TABLEGEN_TARGET heber-tblgen CACHE INTERNAL "")

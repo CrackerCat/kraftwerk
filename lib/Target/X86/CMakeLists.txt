@@ -1,9 +1,9 @@
 set(LLVM_TARGET_DEFINITIONS X86Semantics.td)
-tablegen(HEBER X86Semantics.inc -gen-x86-semantics
-  -I ${HEBER_SOURCE_DIR}/include)
-add_public_tablegen_target(HeberX86SemanticsIncGen)
+tablegen(KRAFTWERK X86Semantics.inc -gen-x86-semantics
+  -I ${KRAFTWERK_SOURCE_DIR}/include)
+add_public_tablegen_target(KraftwerkX86SemanticsIncGen)
 
-add_mlir_library(HeberX86
+add_mlir_library(KraftwerkX86
   FoldImageLoads.cpp
   Lifter.cpp
   MachineState.cpp
@@ -14,11 +14,11 @@ add_mlir_library(HeberX86
   X86Semantics.cpp
 
   DEPENDS
-  HeberX86SemanticsIncGen
+  KraftwerkX86SemanticsIncGen
 
   LINK_LIBS PUBLIC
-  HeberMach
-  HeberSupport
+  KraftwerkMach
+  KraftwerkSupport
   MLIRArithDialect
   MLIRControlFlowDialect
   MLIRFuncDialect
@@ -28,4 +28,4 @@ add_mlir_library(HeberX86
   MLIRTransforms
   Zydis::Zydis
   )
-target_include_directories(obj.HeberX86 PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(obj.KraftwerkX86 PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

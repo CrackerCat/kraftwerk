@@ -1,9 +1,9 @@
 // Instantiates the semantics generated from X86Semantics.td.
-#include "heber/Target/X86/SemBuilder.h"
+#include "kraftwerk/Target/X86/SemBuilder.h"
 
-using namespace heber::x86;
+using namespace kraftwerk::x86;
 using mlir::Value;
-using FlagKind = heber::mach::FlagKind;
-using FlagOp = heber::mach::FlagOp;
+using FlagKind = kraftwerk::mach::FlagKind;
+using FlagOp = kraftwerk::mach::FlagOp;
 
 #include "X86Semantics.inc"

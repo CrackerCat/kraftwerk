@@ -1,10 +1,10 @@
-add_mlir_dialect_library(HeberMach
+add_mlir_dialect_library(KraftwerkMach
   MachDialect.cpp
   MachOps.cpp
   FlagSemantics.cpp
 
   ADDITIONAL_HEADER_DIRS
-  ${HEBER_SOURCE_DIR}/include/heber/Dialect/Mach
+  ${KRAFTWERK_SOURCE_DIR}/include/kraftwerk/Dialect/Mach
 
   DEPENDS
   MLIRMachOpsIncGen

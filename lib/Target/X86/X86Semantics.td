@@ -5,7 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-include "heber/Target/X86/SemanticsBase.td"
+include "kraftwerk/Target/X86/SemanticsBase.td"
 
 //===--- Data movement ---------------------------------------------------===//
 
@@ -43,6 +43,22 @@ def : Sem<["nop", "endbr64", "endbr32", "pause", "prefetcht0", "prefetcht1",
 def : Sem<["push"], [(push (sextto 0, (op 0)))]> { let Operands = "i"; }
 def : Sem<["push"], [(push (op 0))]>;
 def : Sem<["pop"], [(bind $v, (pop 0)), (set (op 0), $v)]>;
+// RFLAGS image: the six status flags, bit 1 (always set) and IF (user mode);
+// DF is assumed clear, TF/AC are not modelled.
+def : Sem<["pushfq"],
+          [(push (or (cst 0x202, 64),
+                 (or (zext 64, (flag CF)),
+                 (or (shl (zext 64, (flag PF)), 2),
+                 (or (shl (zext 64, (flag AF)), 4),
+                 (or (shl (zext 64, (flag ZF)), 6),
+                 (or (shl (zext 64, (flag SF)), 7),
+                     (shl (zext 64, (flag OF)), 11))))))))]>;
+def : Sem<["popfq"],
+          [(bind $v, (load 64, (gpr RSP))),
+           (set (gpr RSP), (add (gpr RSP), 8)),
+           (set (flag CF), (testbit $v, 0)), (set (flag PF), (testbit $v, 2)),
+           (set (flag AF), (testbit $v, 4)), (set (flag ZF), (testbit $v, 6)),
+           (set (flag SF), (testbit $v, 7)), (set (flag OF), (testbit $v, 11))]>;
 def : Sem<["leave"], [(set (gpr RSP), (gpr RBP)),
                       (bind $v, (load 64, (gpr RBP))),
                       (set (gpr RBP), $v),

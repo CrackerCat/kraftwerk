@@ -1,0 +1,31 @@
+# --emulate-loader runs a PE's loader stub (Unicorn, minimal Windows
+# environment) and lifts from the state it hands over. The test image comes
+# from test/Inputs/make-loader-pe.py: its entry resolves user32 functions into
+# a read-only table (after VirtualProtect) and jumps into another section.
+# RUN: %python %S/../Inputs/make-loader-pe.py %t.exe
+
+# The run stops when execution enters a new section after API calls.
+# RUN: kraftwerk-lift %t.exe --emulate-loader --emulate-log --list-functions 2>&1 | FileCheck %s --check-prefix=LOG
+# LOG: api: KERNEL32.dll!VirtualProtect(0x140003800, 0x100, 0x4)
+# LOG: api: KERNEL32.dll!LoadLibraryA(user32.dll)
+# LOG: api: KERNEL32.dll!GetProcAddress(user32.dll, MessageBoxA)
+# LOG: api: KERNEL32.dll!GetProcAddress(user32.dll, GetDC)
+# LOG: slot 0x140003800: user32.dll!MessageBoxA
+# LOG: slot 0x140003808: user32.dll!GetDC
+# LOG: loader: entered a new section at 0x140002000 (stopped at 0x140002000, 4 API calls, 2 resolved slots)
+
+# main calls through the table: named after emulation.
+# RUN: kraftwerk-lift %t.exe --emulate-loader --func=0x140002000 -O 2>/dev/null | FileCheck %s --check-prefix=MAIN
+# MAIN: mach.call {{.*}}kraftwerk.import = "user32.dll!MessageBoxA"
+
+# Without emulation the slot is unknown, and because the image imports
+# VirtualProtect its read-only sections are not taken as constant (the
+# zero on disk is not folded into the call target).
+# RUN: kraftwerk-lift %t.exe --func=0x140002000 -O | FileCheck %s --check-prefix=STATIC
+# STATIC-NOT: kraftwerk.import
+# STATIC: %[[T:[0-9]+]] = mach.load %arg40[%c5368723456_i64] : i64
+# STATIC: mach.call %[[T]](
+
+# An explicit stop address.
+# RUN: kraftwerk-lift %t.exe --emulate-loader --stop-at=0x140002000 --list-functions 2>&1 | FileCheck %s --check-prefix=STOP
+# STOP: loader: reached 0x140002000 (stopped at 0x140002000, 4 API calls, 2 resolved slots)

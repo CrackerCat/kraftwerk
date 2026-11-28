@@ -3,13 +3,13 @@
 #   0x1000: test edi, edi ; jz 0x1009 ; call 0x100a
 #   0x1009: ret
 #   0x100a: ud2
-# RUN: heber-lift --hex="85 ff 74 05 e8 01 00 00 00 c3 0f 0b" | FileCheck %s
+# RUN: kraftwerk-lift --hex="85 ff 74 05 e8 01 00 00 00 c3 0f 0b" | FileCheck %s
 # CHECK: mach.call
 # CHECK-NEXT: mach.trap
 # CHECK-NOT: mach.call
 
 # A callee that returns is followed as usual.
-# RUN: heber-lift --hex="e8 01 00 00 00 c3 c3" | FileCheck %s --check-prefix=RET
+# RUN: kraftwerk-lift --hex="e8 01 00 00 00 c3 c3" | FileCheck %s --check-prefix=RET
 # RET: mach.call
 # RET-NOT: mach.trap
 # RET: return

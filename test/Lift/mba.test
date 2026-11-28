@@ -2,21 +2,21 @@
 # MBA-obfuscated machine code (inline assembly in test/Inputs/mba.c) reduces
 # to the plain operation under --abi --mba, and still matches Unicorn.
 # RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/mba.c -o %t
-# RUN: heber-difftest %t --abi=sysv --mba --trials=100 --func=mba_add \
+# RUN: kraftwerk-difftest %t --abi=sysv --mba --trials=100 --func=mba_add \
 # RUN:   --func=mba_sub --func=mba_nested --func=mba_xor32 | FileCheck %s
 # CHECK-NOT: FAIL
 # CHECK-COUNT-4: PASS
 
 # rdi = x, rsi = y, rdx = z.
-# RUN: heber-lift %t --func=mba_add --abi=sysv --mba | FileCheck %s --check-prefix=ADD
+# RUN: kraftwerk-lift %t --func=mba_add --abi=sysv --mba | FileCheck %s --check-prefix=ADD
 # ADD-NOT: arith.xori
 # ADD-NOT: arith.andi
 # ADD: arith.addi %arg7, %arg6 : i64
-# RUN: heber-lift %t --func=mba_sub --abi=sysv --mba | FileCheck %s --check-prefix=SUB
+# RUN: kraftwerk-lift %t --func=mba_sub --abi=sysv --mba | FileCheck %s --check-prefix=SUB
 # SUB: arith.subi %arg7, %arg6 : i64
-# RUN: heber-lift %t --func=mba_nested --abi=sysv --mba | FileCheck %s --check-prefix=NEST
+# RUN: kraftwerk-lift %t --func=mba_nested --abi=sysv --mba | FileCheck %s --check-prefix=NEST
 # NEST: %[[S:.*]] = arith.addi %arg7, %arg6 : i64
 # NEST: arith.addi %[[S]], %arg2 : i64
-# RUN: heber-lift %t --func=mba_xor32 --abi=sysv --mba | FileCheck %s --check-prefix=XOR
+# RUN: kraftwerk-lift %t --func=mba_xor32 --abi=sysv --mba | FileCheck %s --check-prefix=XOR
 # XOR-NOT: arith.subi
 # XOR: arith.xori %{{.*}}, %{{.*}} : i32

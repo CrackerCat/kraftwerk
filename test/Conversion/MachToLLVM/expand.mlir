@@ -1,4 +1,4 @@
-// RUN: heber-opt %s -mach-expand | FileCheck %s
+// RUN: kraftwerk-opt %s -mach-expand | FileCheck %s
 
 // CHECK-LABEL: @slice
 // CHECK: %[[C:.*]] = arith.constant 8 : i64

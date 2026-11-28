@@ -1,4 +1,4 @@
-# Heber
+# Kraftwerk
 
 MLIR-based x86-64/AArch64 lifter for MBA- and VM-obfuscated code.
 

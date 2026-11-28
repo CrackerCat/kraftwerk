@@ -9,7 +9,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "heber/MBA/MBA.h"
+#include "kraftwerk/MBA/MBA.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -22,8 +22,8 @@
 #include "simba/Core.h"
 
 using namespace mlir;
-using namespace heber;
-using namespace heber::mba;
+using namespace kraftwerk;
+using namespace kraftwerk::mba;
 
 namespace {
 
@@ -345,9 +345,9 @@ struct SimplifyMBAPass
 } // namespace
 
 std::unique_ptr<Pass>
-heber::mba::createSimplifyMBAPass(const SimplifyOptions &options,
+kraftwerk::mba::createSimplifyMBAPass(const SimplifyOptions &options,
                                   SimplifyStats *stats) {
   return std::make_unique<SimplifyMBAPass>(options, stats);
 }
 
-void heber::mba::registerMBAPasses() { PassRegistration<SimplifyMBAPass>(); }
+void kraftwerk::mba::registerMBAPasses() { PassRegistration<SimplifyMBAPass>(); }

@@ -1,4 +1,4 @@
-// RUN: heber-opt %s -split-input-file -verify-diagnostics
+// RUN: kraftwerk-opt %s -split-input-file -verify-diagnostics
 
 func.func @slice_oob(%x: i64) -> i32 {
   // expected-error @+1 {{bit range [40, 72) exceeds input width 64}}

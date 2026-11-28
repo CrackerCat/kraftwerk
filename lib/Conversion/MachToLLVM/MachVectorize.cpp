@@ -23,8 +23,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "heber/Conversion/Passes.h"
-#include "heber/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -35,14 +35,14 @@
 
 #include <map>
 
-namespace heber {
+namespace kraftwerk {
 #define GEN_PASS_DEF_MACHVECTORIZE
-#include "heber/Conversion/Passes.h.inc"
-} // namespace heber
+#include "kraftwerk/Conversion/Passes.h.inc"
+} // namespace kraftwerk
 
 using namespace mlir;
-using namespace heber;
-using namespace heber::mach;
+using namespace kraftwerk;
+using namespace kraftwerk::mach;
 
 namespace {
 
@@ -181,7 +181,7 @@ private:
 };
 
 struct MachVectorizePass
-    : heber::impl::MachVectorizeBase<MachVectorizePass> {
+    : kraftwerk::impl::MachVectorizeBase<MachVectorizePass> {
   void runOnOperation() override {
     SmallVector<ConcatOp> concats;
     getOperation()->walk([&](ConcatOp c) { concats.push_back(c); });

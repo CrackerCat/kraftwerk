@@ -1,5 +1,5 @@
 # mov ah, bl; mov ecx, edx; add si, 1; ret
-# RUN: heber-lift --hex="88 dc 89 d1 66 83 c6 01 c3" -O | FileCheck %s
+# RUN: kraftwerk-lift --hex="88 dc 89 d1 66 83 c6 01 c3" -O | FileCheck %s
 
 # AH write is an insert at bit 8; a 32-bit write zero-extends; a 16-bit
 # write is an insert at bit 0.

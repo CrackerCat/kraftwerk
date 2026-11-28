@@ -1,4 +1,4 @@
-add_subdirectory(heber-opt)
-add_subdirectory(heber-flagcheck)
-add_subdirectory(heber-lift)
-add_subdirectory(heber-difftest)
+add_subdirectory(kraftwerk-opt)
+add_subdirectory(kraftwerk-flagcheck)
+add_subdirectory(kraftwerk-lift)
+add_subdirectory(kraftwerk-difftest)

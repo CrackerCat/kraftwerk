@@ -1,11 +1,11 @@
-#include "heber/Dialect/Mach/FlagSemantics.h"
+#include "kraftwerk/Dialect/Mach/FlagSemantics.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 
 using namespace mlir;
 using llvm::APInt;
 
-namespace heber::mach {
+namespace kraftwerk::mach {
 
 unsigned flagOpArity(FlagOp kind) {
   switch (kind) {
@@ -344,4 +344,4 @@ Value buildFlag(OpBuilder &b, Location loc, FlagKind flag, FlagOp kind,
   llvm_unreachable("unknown flag");
 }
 
-} // namespace heber::mach
+} // namespace kraftwerk::mach
