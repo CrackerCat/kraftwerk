@@ -191,6 +191,64 @@ struct CallLowering : ConvertOpToLLVMPattern<CallOp> {
   }
 };
 
+/// Calls through a state buffer, for embedders that run callees themselves
+/// (the difftest's call bridge): operand i is stored in 16-byte slot i
+/// (i1 as a byte), `__kraftwerk_call_state(target, buffer)` is called, and
+/// result j is loaded from slot j.
+struct CallBridgeLowering : ConvertOpToLLVMPattern<CallOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult
+  matchAndRewrite(CallOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    MLIRContext *ctx = op.getContext();
+    Location loc = op.getLoc();
+    SmallVector<Type> resTys;
+    if (failed(getTypeConverter()->convertTypes(op.getResultTypes(), resTys)))
+      return failure();
+    unsigned slots = std::max<unsigned>(adaptor.getArgs().size(),
+                                        resTys.size());
+    auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+    auto i8 = IntegerType::get(ctx, 8);
+    auto i64 = IntegerType::get(ctx, 64);
+    // The buffer lives in the entry block so loops do not grow the stack.
+    Value buf;
+    {
+      OpBuilder::InsertionGuard g(rewriter);
+      Block &entry = op->getParentRegion()->front();
+      rewriter.setInsertionPointToStart(&entry);
+      Value n = LLVM::ConstantOp::create(rewriter, loc, i64,
+                                         rewriter.getI64IntegerAttr(16 * slots));
+      buf = LLVM::AllocaOp::create(rewriter, loc, ptrTy, i8, n, 16);
+    }
+    auto slot = [&](unsigned i) -> Value {
+      return LLVM::GEPOp::create(rewriter, loc, ptrTy, i8, buf,
+                                 ArrayRef<LLVM::GEPArg>{int32_t(16 * i)});
+    };
+    for (auto [i, v] : llvm::enumerate(adaptor.getArgs())) {
+      Value x = v;
+      if (x.getType().isInteger(1))
+        x = LLVM::ZExtOp::create(rewriter, loc, i8, x);
+      LLVM::StoreOp::create(rewriter, loc, x, slot(i), 1);
+    }
+    auto fnTy = LLVM::LLVMFunctionType::get(LLVM::LLVMVoidType::get(ctx),
+                                            {i64, ptrTy});
+    auto fn = getOrDeclare(rewriter, op, "__kraftwerk_call_state", fnTy);
+    LLVM::CallOp::create(rewriter, loc, fn,
+                         ValueRange{adaptor.getTarget(), buf});
+    SmallVector<Value> results;
+    for (auto [j, t] : llvm::enumerate(resTys)) {
+      if (t.isInteger(1)) {
+        Value b = LLVM::LoadOp::create(rewriter, loc, i8, slot(j), 1);
+        results.push_back(LLVM::TruncOp::create(rewriter, loc, t, b));
+      } else {
+        results.push_back(LLVM::LoadOp::create(rewriter, loc, t, slot(j), 1));
+      }
+    }
+    rewriter.replaceOp(op, results);
+    return success();
+  }
+};
+
 /// Memory becomes real loads and stores emitted in block order, which is only
 /// correct if that order agrees with the token chain: a state consumed by a
 /// store must not be read or consumed by anything that runs after the store.
@@ -256,6 +314,7 @@ LogicalResult verifyTokenOrder(Operation *root) {
 
 struct ConvertMachToLLVMPass
     : kraftwerk::impl::ConvertMachToLLVMBase<ConvertMachToLLVMPass> {
+  using ConvertMachToLLVMBase::ConvertMachToLLVMBase;
   void runOnOperation() override {
     ModuleOp module = getOperation();
     MLIRContext *ctx = &getContext();
@@ -283,8 +342,12 @@ struct ConvertMachToLLVMPass
     ub::populateUBToLLVMConversionPatterns(converter, patterns);
     populateFuncToLLVMConversionPatterns(converter, patterns);
     patterns.add<LoadLowering, StoreLowering, UndefLowering,
-                 JumpIndirectLowering, CallLowering, TrapLowering,
-                 OpaqueLowering, BitcastLowering>(converter);
+                 JumpIndirectLowering, TrapLowering, OpaqueLowering,
+                 BitcastLowering>(converter);
+    if (callBridge)
+      patterns.add<CallBridgeLowering>(converter);
+    else
+      patterns.add<CallLowering>(converter);
 
     LLVMConversionTarget target(*ctx);
     target.addLegalOp<ModuleOp>();

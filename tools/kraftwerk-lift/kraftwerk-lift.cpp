@@ -78,6 +78,9 @@ static cl::opt<unsigned long long> stopAt(
     "stop-at", cl::init(0),
     cl::desc("with --emulate-loader: stop at this address instead of the "
              "first new section entered after an API call"));
+static cl::opt<std::string> emulateArgs(
+    "emulate-args", cl::init(""),
+    cl::desc("with --emulate-loader: command-line arguments of the program"));
 static cl::opt<bool> emulateLog(
     "emulate-log", cl::desc("with --emulate-loader: print API calls and "
                             "resolved slots"));
@@ -454,6 +457,8 @@ int main(int argc, char **argv) {
     if (emulateLoader) {
       kraftwerk::EmulateOptions eo;
       eo.stopAt = stopAt;
+      if (!emulateArgs.empty())
+        eo.commandLine += " " + emulateArgs;
       auto run = kraftwerk::emulateLoader(*image, eo);
       if (!run) {
         errs() << inputFile << ": " << toString(run.takeError()) << "\n";

@@ -1,0 +1,10 @@
+# The difftest's call bridge: callees run in Unicorn on the same memory, so
+# functions with calls can be compared (test/Inputs/calls.c).
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/calls.c -o %t
+# RUN: kraftwerk-difftest %t --bridge-calls --trials=50 --func=caller \
+# RUN:   --func=writes_through_callee:ptr --func=fact:small | FileCheck %s
+# RUN: kraftwerk-difftest %t --bridge-calls --abi=sysv --trials=50 \
+# RUN:   --func=caller --func=writes_through_callee:ptr --func=fact:small \
+# RUN:   | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-3: PASS

@@ -34,6 +34,11 @@ def ConvertMachToLLVM : Pass<"convert-mach-to-llvm", "::mlir::ModuleOp"> {
     `__kraftwerk_jump_indirect` and `__kraftwerk_call*`. No `mustprogress` or other
     forward-progress attribute is ever added.
   }];
+  let options = [
+    Option<"callBridge", "call-bridge", "bool", /*default=*/"false",
+           "Lower calls to __kraftwerk_call_state(target, buffer) with the "
+           "state in 16-byte slots (for embedders that run callees)">
+  ];
   let dependentDialects = ["::mlir::LLVM::LLVMDialect"];
 }
 

@@ -29,6 +29,8 @@ struct EmulateOptions {
   /// run in before, after at least one API call (the stub handing over).
   bool stopOnNewSection = true;
   uint64_t maxInstructions = 50'000'000;
+  /// The program's command line (GetCommandLine).
+  std::string commandLine = "prog.exe";
 };
 
 struct LoaderRun {
@@ -45,8 +47,21 @@ struct LoaderRun {
   std::map<uint64_t, std::string> resolvedSlots;
   /// Ranges made writable by VirtualProtect.
   std::vector<std::pair<uint64_t, uint64_t>> writable;
+  /// API thunk assignments (thunk address -> "dll!name"); the memory
+  /// snapshot contains these addresses (see WinEnvironment::adoptThunks).
+  std::map<uint64_t, std::string> thunks;
   /// The image's mapped bytes when emulation stopped.
   std::vector<std::pair<uint64_t, std::vector<uint8_t>>> memory;
+  /// Everything else that was mapped (stack, TEB/PEB, heap), except the API
+  /// thunks.
+  std::vector<std::pair<uint64_t, std::vector<uint8_t>>> otherMemory;
+  /// Registers when emulation stopped.
+  struct Registers {
+    uint64_t gpr[16] = {};  // rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15
+    uint64_t rflags = 0;
+    uint8_t xmm[16][16] = {};
+    uint64_t fsBase = 0, gsBase = 0;
+  } registers;
 };
 
 llvm::Expected<LoaderRun> emulateLoader(const BinaryImage &image,

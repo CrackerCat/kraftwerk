@@ -271,6 +271,20 @@ public:
         return {uint64_t(*k)};
       return {};
     }
+    // A merge of constants (block arguments, selects): code shared between
+    // places that pass their continuation in a register.
+    {
+      std::vector<uint64_t> set;
+      llvm::DenseSet<Value> seen;
+      if (constantsOf(target, set, seen, 0) && !set.empty()) {
+        std::vector<uint64_t> out;
+        for (uint64_t t : set)
+          if (image.isExecutable(t) && !llvm::is_contained(out, t))
+            out.push_back(t);
+        if (!out.empty())
+          return out;
+      }
+    }
     // target = K + ext(entry) or entry, entry = load(C + idx * s).
     int64_t base = 0;
     Value entry = target;
@@ -325,6 +339,48 @@ public:
     }
     isTable = true;
     return out;
+  }
+
+  /// Collects the values `v` can have if all of them are constants that
+  /// flow through block arguments and selects; false otherwise. A worklist,
+  /// since every block passes the whole state on (long chains).
+  bool constantsOf(Value v, std::vector<uint64_t> &out,
+                   llvm::DenseSet<Value> &seen, unsigned) {
+    SmallVector<Value> work{v};
+    while (!work.empty()) {
+      Value x = work.pop_back_val();
+      if (seen.size() > 50000 || out.size() > opts.maxTableEntries)
+        return false;
+      if (auto k = constOf(x)) {
+        if (!llvm::is_contained(out, uint64_t(*k)))
+          out.push_back(uint64_t(*k));
+        continue;
+      }
+      if (!seen.insert(x).second)
+        continue;
+      if (auto sel = x.getDefiningOp<arith::SelectOp>()) {
+        work.push_back(sel.getTrueValue());
+        work.push_back(sel.getFalseValue());
+        continue;
+      }
+      auto arg = dyn_cast<BlockArgument>(x);
+      if (!arg || arg.getOwner()->isEntryBlock())
+        return false;
+      Block *blk = arg.getOwner();
+      if (blk->hasNoPredecessors())
+        continue; // unreachable: contributes nothing
+      for (auto it = blk->pred_begin(); it != blk->pred_end(); ++it) {
+        auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+        if (!br)
+          return false;
+        SuccessorOperands so = br.getSuccessorOperands(it.getSuccessorIndex());
+        Value in = so[arg.getArgNumber()];
+        if (!in)
+          return false;
+        work.push_back(in);
+      }
+    }
+    return true;
   }
 
   const BinaryImage &image;

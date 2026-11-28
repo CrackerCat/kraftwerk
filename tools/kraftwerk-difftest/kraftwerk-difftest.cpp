@@ -27,6 +27,8 @@
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Support/BinaryImage.h"
 #include "kraftwerk/Target/X86/Lifter.h"
+#include "kraftwerk/Emu/LoaderEmulator.h"
+#include "kraftwerk/Emu/WinEnvironment.h"
 #include "kraftwerk/Target/X86/Passes.h"
 #include "kraftwerk/Target/X86/Resolve.h"
 #ifdef KRAFTWERK_HAVE_SIMBA
@@ -56,6 +58,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <csetjmp>
 #include <random>
 #include <sys/mman.h>
 
@@ -76,6 +79,25 @@ static cl::opt<unsigned> trials("trials", cl::init(100));
 static cl::opt<unsigned> seed("seed", cl::init(1));
 static cl::opt<bool> mbaSimplify(
     "mba", cl::desc("run mba-simplify (SiMBA) before export"));
+static cl::opt<bool> emulateLoaderOpt(
+    "emulate-loader",
+    cl::desc("PE: run the loader stub first (see kraftwerk-lift), then test "
+             "functions in the emulated Windows environment (TEB/PEB, API "
+             "thunks); implies --bridge-calls"));
+static cl::opt<std::string> emulateArgs(
+    "emulate-args", cl::init(""),
+    cl::desc("with --emulate-loader: command-line arguments of the program"));
+static cl::opt<unsigned long long> emulateStopAt(
+    "emulate-stop-at", cl::init(0),
+    cl::desc("with --emulate-loader: run the program up to this address and "
+             "test from that state (instead of the loader hand-over)"));
+static cl::opt<unsigned> showSkips(
+    "show-skips", cl::init(0),
+    cl::desc("print why the first N skipped trials were skipped"));
+static cl::opt<bool> bridgeCalls(
+    "bridge-calls",
+    cl::desc("run callees of the tested function in Unicorn (on the same "
+             "memory) instead of aborting at calls"));
 static cl::opt<bool> resolve(
     "resolve", cl::desc("resolve indirect jumps and constant branches"));
 static cl::opt<bool> noVectorize(
@@ -154,11 +176,22 @@ struct Region {
   std::vector<uint8_t> initial;
 };
 
+// Reaching an unresolved jump means the lift is incomplete on this path,
+// not wrong: during a trial, leave the lifted code and report it.
+static jmp_buf *unresolvedExit = nullptr;
+static uint64_t unresolvedTarget = 0;
+
 extern "C" void kraftwerkJumpIndirect(uint64_t target) {
+  if (unresolvedExit) {
+    unresolvedTarget = target;
+    longjmp(*unresolvedExit, 1);
+  }
   errs() << "lifted code reached an unresolved jump to 0x"
          << utohexstr(target) << "\n";
   std::abort();
 }
+
+extern "C" void kraftwerkCallState(uint64_t target, uint8_t *state);
 
 extern "C" void kraftwerkCallOut() {
   errs() << "lifted code called out of the function\n";
@@ -200,6 +233,104 @@ public:
     return stack && scratch;
   }
 
+  /// Windows mode: a WinEnvironment on this engine (TEB/PEB, API thunks
+  /// with the given assignments, which the image's memory refers to).
+  bool setupWindows(const std::map<uint64_t, std::string> &thunks) {
+    uint64_t base = image.segments().empty()
+                        ? 0
+                        : image.segments().front().addr & ~(0xFFFFull);
+    env = std::make_unique<WinEnvironment>(
+        uc, base, [this](uint64_t a, uint64_t s) { return mapBoth(a, s); });
+    env->adoptThunks(thunks);
+    env->onStop = [this](const std::string &why) { envStop = why; };
+    if (!emulateArgs.empty())
+      env->commandLine += " " + emulateArgs;
+    if (Error e = env->setup())
+      return fail(toString(std::move(e)));
+    // Reset the TEB/PEB with the image for every trial.
+    for (uint64_t a : {WinEnvironment::kTeb}) {
+      Region r{a, 2 * kPage, std::vector<uint8_t>(2 * kPage)};
+      std::memcpy(r.initial.data(), reinterpret_cast<void *>(a), 2 * kPage);
+      regions.push_back(std::move(r));
+    }
+    windows = true;
+    return true;
+  }
+
+  /// Snapshot mode: the program's memory outside the image (stack, heap,
+  /// TEB/PEB) and its registers at the stop point become every trial's
+  /// starting state.
+  bool loadSnapshot(const LoaderRun &run) {
+    for (const auto &[addr, bytes] : run.otherMemory) {
+      Region *existing = nullptr;
+      for (Region &r : regions)
+        if (addr >= r.addr && addr + bytes.size() <= r.addr + r.size)
+          existing = &r;
+      if (!existing) {
+        if (!mapBoth(addr, bytes.size()))
+          return false;
+        regions.push_back({addr, bytes.size(), bytes});
+        if (addr >= WinEnvironment::kHeapBase &&
+            addr < WinEnvironment::kModuleBase)
+          env->reserveHeapUpTo(addr + bytes.size());
+        continue;
+      }
+      std::copy(bytes.begin(), bytes.end(),
+                existing->initial.begin() + (addr - existing->addr));
+    }
+    State st{};
+    std::copy(std::begin(run.registers.gpr), std::end(run.registers.gpr),
+              st.gpr);
+    for (unsigned i = 0; i < kNumFlags; ++i)
+      st.flags[i] = (run.registers.rflags >> kEflagsBit[i]) & 1;
+    std::memcpy(st.xmm, run.registers.xmm, sizeof(st.xmm));
+    st.seg[0] = run.registers.fsBase;
+    st.seg[1] = run.registers.gsBase;
+    snapshot = st;
+    return true;
+  }
+
+  /// The call bridge: runs `target` in Unicorn from the state in `buf`
+  /// (16-byte slots, see CallBridgeLowering) until it returns to the
+  /// address on top of the stack, and writes the state back.
+  void bridge(uint64_t target, uint8_t *buf) {
+    auto slot = [&](unsigned i) { return buf + 16 * i; };
+    for (unsigned i = 0; i < kNumGPRs; ++i)
+      uc_reg_write(uc, kUcGpr[i], slot(i));
+    uint64_t eflags = 0x202;
+    for (unsigned i = 0; i < kNumFlags; ++i)
+      eflags |= uint64_t(*slot(kNumGPRs + i) & 1) << kEflagsBit[i];
+    uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
+    for (unsigned i = 0; i < kNumXMMs; ++i)
+      uc_reg_write(uc, UC_X86_REG_XMM0 + i, slot(kNumGPRs + kNumFlags + i));
+    for (unsigned i = 0; i < kNumSegs; ++i)
+      uc_reg_write(uc, kUcSeg[i],
+                   slot(kNumGPRs + kNumFlags + kNumXMMs + i));
+    uint64_t rsp;
+    std::memcpy(&rsp, slot(unsigned(Reg::RSP)), 8);
+    uint64_t retAddr = *reinterpret_cast<uint64_t *>(rsp);
+    envStop.clear();
+    uc_err e = uc_emu_start(uc, target, retAddr, 0, 50'000'000);
+    uint64_t pc = 0;
+    uc_reg_read(uc, UC_X86_REG_RIP, &pc);
+    if (bridgeError.empty() &&
+        (e != UC_ERR_OK || !envStop.empty() || pc != retAddr))
+      bridgeError = formatv("call to {0:x}: {1}", target,
+                            !envStop.empty() ? envStop
+                            : e != UC_ERR_OK ? std::string(uc_strerror(e))
+                                             : "did not return")
+                        .str();
+    for (unsigned i = 0; i < kNumGPRs; ++i)
+      uc_reg_read(uc, kUcGpr[i], slot(i));
+    uc_reg_read(uc, UC_X86_REG_EFLAGS, &eflags);
+    for (unsigned i = 0; i < kNumFlags; ++i)
+      *slot(kNumGPRs + i) = (eflags >> kEflagsBit[i]) & 1;
+    for (unsigned i = 0; i < kNumXMMs; ++i)
+      uc_reg_read(uc, UC_X86_REG_XMM0 + i, slot(kNumGPRs + kNumFlags + i));
+    for (unsigned i = 0; i < kNumSegs; ++i)
+      uc_reg_read(uc, kUcSeg[i], slot(kNumGPRs + kNumFlags + kNumXMMs + i));
+  }
+
   /// Runs one trial; returns false and prints the first difference.
   /// Adjusts a trial's input: the state, given a pointer into the scratch
   /// buffer and the buffer's initial contents (at address `scratchBase()`).
@@ -215,7 +346,7 @@ public:
 
   /// Result of one trial: Ok, Mismatch (see error()), or Skipped when the
   /// hardware run faulted (e.g. #DE).
-  enum Outcome { Ok, Mismatch, Skipped };
+  enum Outcome { Ok, Mismatch, Skipped, Incomplete };
 
   Outcome trial(uint64_t entry, void (*lifted)(void *),
                 ArrayRef<std::string> argKinds, unsigned n,
@@ -243,9 +374,17 @@ public:
     // Segment bases point into the scratch buffer (fs:[disp8] etc.).
     for (unsigned i = 0; i < kNumSegs; ++i)
       in.seg[i] = scratch + kScratchSize / 4 + 0x1000 * i;
+    if (windows) {
+      in.seg[0] = 0;                    // fs is unused on x64 Windows
+      in.seg[1] = WinEnvironment::kTeb; // gs: the TEB
+    }
     uint64_t sp = (stack + kStackSize / 2) & ~uint64_t(15);
     sp -= 8; // as after the call instruction
     in.gpr[unsigned(Reg::RSP)] = sp;
+    if (snapshot) {
+      in = *snapshot;
+      sp = in.gpr[unsigned(Reg::RSP)];
+    }
     std::vector<uint8_t> scratchInit(kScratchSize);
     for (auto &byte : scratchInit)
       byte = rng();
@@ -270,9 +409,23 @@ public:
       uc_reg_write(uc, UC_X86_REG_XMM0 + i, in.xmm[i]);
     for (unsigned i = 0; i < kNumSegs; ++i)
       uc_reg_write(uc, kUcSeg[i], &in.seg[i]);
+    envStop.clear();
     uc_err e = uc_emu_start(uc, entry, kReturnAddr, 0, 50'000'000);
     if (e == UC_ERR_EXCEPTION)
       return Skipped;
+    // Random inputs crash real programs easily (bad pointers, APIs the
+    // environment does not provide): such trials say nothing.
+    if (windows && (e != UC_ERR_OK || !envStop.empty())) {
+      if (skipsShown < showSkips) {
+        ++skipsShown;
+        uint64_t pc = 0;
+        uc_reg_read(uc, UC_X86_REG_RIP, &pc);
+        errs() << formatv("  skipped trial {0} at {1:x}: {2}\n", n, pc,
+                          !envStop.empty() ? envStop
+                                           : std::string(uc_strerror(e)));
+      }
+      return Skipped;
+    }
     if (e != UC_ERR_OK)
       return mismatch("unicorn: " + std::string(uc_strerror(e)));
     uint64_t pcAfter;
@@ -297,9 +450,34 @@ public:
     uc_mem_read(uc, stack, hwStack.data(), kStackSize);
     uc_mem_read(uc, scratch, hwScratch.data(), kScratchSize);
 
-    // Lifted run (host memory was reset above, same contents).
+    std::vector<std::vector<uint8_t>> hwRegions;
+    if (windows)
+      for (const Region &r : regions) {
+        hwRegions.emplace_back(r.size);
+        std::memcpy(hwRegions.back().data(),
+                    reinterpret_cast<const void *>(r.addr), r.size);
+      }
+
+    // Lifted run, from the same memory (Unicorn shares it, so reset it).
+    resetMemory(scratchInit);
+    std::memcpy(reinterpret_cast<void *>(sp), &ret, 8);
     State out = in;
+    bridgeError.clear();
+    jmp_buf exit;
+    if (setjmp(exit)) {
+      unresolvedExit = nullptr;
+      err = formatv("trial {0}: reached an unresolved jump to {1:x}", n,
+                    unresolvedTarget)
+                .str();
+      return Incomplete;
+    }
+    unresolvedExit = &exit;
     lifted(&out);
+    unresolvedExit = nullptr;
+    if (!bridgeError.empty())
+      return mismatch(formatv("trial {0}: {1} (the hardware run passed)", n,
+                              bridgeError)
+                          .str());
 
     // With --abi, only the registers the convention defines at return.
     // The table is written out here, independently of the lifter's
@@ -362,6 +540,17 @@ public:
     if (auto d = firstDiff(scratch, hwScratch))
       return mismatch(
           formatv("trial {0}: memory differs at {1:x}", n, *d).str());
+    for (size_t i = 0; i < hwRegions.size(); ++i) {
+      // The stack below the final rsp is dead with promotion/a convention.
+      size_t from = 0;
+      uint64_t hrsp = hw.gpr[unsigned(Reg::RSP)];
+      if ((!promoteStack.empty() || !abi.empty()) && hrsp > regions[i].addr &&
+          hrsp <= regions[i].addr + regions[i].size)
+        from = hrsp - regions[i].addr;
+      if (auto d = firstDiff(regions[i].addr, hwRegions[i], from))
+        return mismatch(
+            formatv("trial {0}: memory differs at {1:x}", n, *d).str());
+    }
     return Ok;
   }
 
@@ -383,7 +572,9 @@ private:
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == MAP_FAILED || p != reinterpret_cast<void *>(addr))
       return fail("cannot map 0x" + utohexstr(addr) + " in this process");
-    if (uc_mem_map(uc, addr, size, UC_PROT_ALL) != UC_ERR_OK)
+    // Unicorn works on this process's memory directly, so callees run by
+    // the call bridge see what the lifted code wrote.
+    if (uc_mem_map_ptr(uc, addr, size, UC_PROT_ALL, p) != UC_ERR_OK)
       return fail("cannot map 0x" + utohexstr(addr) + " in unicorn");
     return true;
   }
@@ -396,7 +587,7 @@ private:
       return 0;
     }
     uint64_t a = reinterpret_cast<uint64_t>(p);
-    if (uc_mem_map(uc, a, size, UC_PROT_ALL) != UC_ERR_OK) {
+    if (uc_mem_map_ptr(uc, a, size, UC_PROT_ALL, p) != UC_ERR_OK) {
       fail("cannot map scratch in unicorn");
       return 0;
     }
@@ -434,7 +625,63 @@ private:
   std::vector<Region> regions;
   uint64_t stack = 0, scratch = 0;
   std::string err;
+  std::unique_ptr<WinEnvironment> env;
+  bool windows = false;
+  std::string envStop, bridgeError;
+  unsigned skipsShown = 0;
+  std::optional<State> snapshot;
+
+public:
+  /// Runs one instruction sequence (`code`, ending in ret) in Unicorn with
+  /// the given registers set, for environment queries (cpuid, xgetbv):
+  /// both runs then see the same CPU.
+  void query(ArrayRef<uint8_t> code, ArrayRef<std::pair<int, uint64_t>> in,
+             ArrayRef<int> outRegs, uint64_t *out) {
+    if (!queryPage) {
+      queryPage = 0x0000740000000000ull;
+      mapBoth(queryPage, kPage);
+    }
+    std::memcpy(reinterpret_cast<void *>(queryPage), code.data(), code.size());
+    uc_ctl_remove_cache(uc, queryPage, queryPage + kPage);
+    for (auto [r, v] : in)
+      uc_reg_write(uc, r, &v);
+    // Return to a `hlt`-free stop: run until the ret's address.
+    uc_emu_start(uc, queryPage, queryPage + code.size() - 1, 0, 100);
+    for (size_t i = 0; i < outRegs.size(); ++i) {
+      out[i] = 0;
+      uc_reg_read(uc, outRegs[i], &out[i]);
+    }
+  }
+
+private:
+  uint64_t queryPage = 0;
 };
+
+Harness *activeHarness = nullptr;
+
+extern "C" void kraftwerkCallState(uint64_t target, uint8_t *state) {
+  activeHarness->bridge(target, state);
+}
+
+extern "C" unsigned __int128 kraftwerkCpuid(uint32_t leaf, uint32_t sub) {
+  uint64_t r[4];
+  activeHarness->query({0x0F, 0xA2, 0xC3},
+                       {{UC_X86_REG_RAX, leaf}, {UC_X86_REG_RCX, sub}},
+                       {UC_X86_REG_EAX, UC_X86_REG_EBX, UC_X86_REG_ECX,
+                        UC_X86_REG_EDX},
+                       r);
+  unsigned __int128 v = 0;
+  for (int i = 3; i >= 0; --i)
+    v = (v << 32) | uint32_t(r[i]);
+  return v;
+}
+
+extern "C" uint64_t kraftwerkXgetbv(uint32_t xcr) {
+  uint64_t r[2];
+  activeHarness->query({0x0F, 0x01, 0xD0, 0xC3}, {{UC_X86_REG_RCX, xcr}},
+                       {UC_X86_REG_EAX, UC_X86_REG_EDX}, r);
+  return (r[1] << 32) | uint32_t(r[0]);
+}
 
 } // namespace
 
@@ -490,7 +737,9 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
       return createStringError("unknown convention " + promoteStack);
     kraftwerk::x86::addPromoteStackPipeline(pm, {*conv});
   }
-  pm.addPass(kraftwerk::createConvertMachToLLVM());
+  kraftwerk::ConvertMachToLLVMOptions lowerOpts;
+  lowerOpts.callBridge = bridgeCalls || emulateLoaderOpt;
+  pm.addPass(kraftwerk::createConvertMachToLLVM(lowerOpts));
   if (failed(pm.run(*module)))
     return createStringError("lowering failed");
   auto engine = mlir::ExecutionEngine::create(*module);
@@ -500,11 +749,19 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
   // a path the trial does not take) resolve to a stub that aborts.
   std::vector<std::string> callStubs;
   module->walk([&](mlir::LLVM::LLVMFuncOp f) {
-    if (f.isExternal() && f.getName().starts_with("__kraftwerk_call"))
+    if (f.isExternal() && f.getName().starts_with("__kraftwerk_call") &&
+        f.getName() != "__kraftwerk_call_state")
       callStubs.push_back(f.getName().str());
   });
   (*engine)->registerSymbols([&](orc::MangleAndInterner interner) {
     orc::SymbolMap map;
+    map[interner("__kraftwerk_cpuid")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkCpuid), JITSymbolFlags::Exported};
+    map[interner("__kraftwerk_xgetbv")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkXgetbv), JITSymbolFlags::Exported};
+    map[interner("__kraftwerk_call_state")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkCallState),
+        JITSymbolFlags::Exported};
     map[interner("__kraftwerk_jump_indirect")] = {
         orc::ExecutorAddr::fromPtr(&kraftwerkJumpIndirect),
         JITSymbolFlags::Exported};
@@ -1270,9 +1527,32 @@ int main(int argc, char **argv) {
     errs() << toString(image.takeError()) << "\n";
     return 2;
   }
+  std::map<uint64_t, std::string> thunks;
+  std::optional<LoaderRun> loaderRun;
+  if (emulateLoaderOpt) {
+    EmulateOptions eo;
+    eo.stopAt = emulateStopAt;
+    if (!emulateArgs.empty())
+      eo.commandLine += " " + emulateArgs;
+    auto run = emulateLoader(*image, eo);
+    if (!run) {
+      errs() << toString(run.takeError()) << "\n";
+      return 2;
+    }
+    if (!run->handedOver) {
+      errs() << "the loader did not hand over: " << run->stopReason << "\n";
+      return 2;
+    }
+    applyLoaderRun(*image, *run);
+    thunks = run->thunks;
+    loaderRun = std::move(*run);
+  }
 
   Harness harness(*image);
-  if (!harness.setup()) {
+  activeHarness = &harness;
+  if (!harness.setup() ||
+      (emulateLoaderOpt && !harness.setupWindows(thunks)) ||
+      (emulateLoaderOpt && emulateStopAt && !harness.loadSnapshot(*loaderRun))) {
     errs() << harness.error() << "\n";
     return 2;
   }
@@ -1294,7 +1574,11 @@ int main(int argc, char **argv) {
         kinds.push_back(k.str());
     }
 
-    auto addr = image->symbolAddress(name);
+    std::optional<uint64_t> addr = image->symbolAddress(name);
+    uint64_t hexAddr = 0;
+    if (!addr && name.starts_with("0x") &&
+        !name.drop_front(2).getAsInteger(16, hexAddr))
+      addr = hexAddr;
     if (!addr) {
       outs() << "FAIL " << name << ": unknown symbol\n";
       ++failures;
@@ -1308,11 +1592,22 @@ int main(int argc, char **argv) {
     }
     auto fn = j->fn;
     bool ok = true;
-    for (unsigned t = 0; t < trials && ok; ++t)
-      ok = harness.trial(*addr, fn, kinds, t, nullptr, 0, nanLane) !=
-           Harness::Mismatch;
+    unsigned compared = 0, incomplete = 0;
+    std::string incompleteWhy;
+    for (unsigned t = 0; t < trials && ok; ++t) {
+      auto r = harness.trial(*addr, fn, kinds, t, nullptr, 0, nanLane);
+      ok = r != Harness::Mismatch;
+      compared += r == Harness::Ok;
+      if (r == Harness::Incomplete && !incomplete++)
+        incompleteWhy = harness.error();
+    }
     if (ok) {
-      outs() << "PASS " << name << " (" << trials << " trials)\n";
+      outs() << "PASS " << name << " (" << trials << " trials";
+      if (compared != trials)
+        outs() << ", " << compared << " compared";
+      if (incomplete)
+        outs() << ", " << incomplete << " incomplete: " << incompleteWhy;
+      outs() << ")\n";
     } else {
       outs() << "FAIL " << name << ": " << harness.error() << "\n";
       ++failures;

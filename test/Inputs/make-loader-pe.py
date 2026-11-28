@@ -5,10 +5,13 @@
 #   .text (entry): VirtualProtect(SLOTS, 0x100, PAGE_READWRITE, &old)
 #                  h = LoadLibraryA("user32.dll")
 #                  SLOTS[0] = GetProcAddress(h, "MessageBoxA")
-#                  SLOTS[1] = GetProcAddress(h, "GetDC")
+#                  k = LoadLibraryA("kernel32.dll")
+#                  SLOTS[1] = GetProcAddress(k, "GetCurrentProcessId")
 #                  SLOTS[2] = ENC ^ KEY            (a "decrypted" constant)
 #                  jmp main
-#   .main:         rcx = SLOTS[2]; call SLOTS[0]; ret
+#   .main:         return GetCurrentProcessId() + SLOTS[2], through SLOTS[1]
+#                  (a function the difftest can run in its environment)
+#   .main+0x40:    rcx = SLOTS[2]; call SLOTS[0] (MessageBoxA); ret
 #   .rdata:        imports (kernel32: VirtualProtect, LoadLibraryA,
 #                  GetProcAddress), strings, SLOTS at +0x800 (read-only on
 #                  disk, zero).
@@ -20,7 +23,8 @@ TEXT, MAIN, RDATA = 0x1000, 0x2000, 0x3000
 IAT = RDATA + 0x60
 IAT_VP, IAT_LL, IAT_GPA = IAT, IAT + 8, IAT + 16
 STR_K32, STR_USER32 = RDATA + 0x80, RDATA + 0x100
-STR_MBOX, STR_GETDC = RDATA + 0x110, RDATA + 0x120
+STR_MBOX, STR_GETPID = RDATA + 0x110, RDATA + 0x120
+STR_K32_LOWER = RDATA + 0x140
 SLOTS = RDATA + 0x800
 ENC, KEY = 0x1122334455667788, 0x1122334455667788 ^ 42
 
@@ -54,7 +58,9 @@ entry = b"".join([
     b"\x48\x89\xd9", mov_rdx(va(STR_MBOX)),      # mov rcx, rbx
     mov_rax(va(IAT_GPA)), CALL_RAX_MEM,
     mov_rcx(va(SLOTS)), b"\x48\x89\x01",         # mov [rcx], rax
-    b"\x48\x89\xd9", mov_rdx(va(STR_GETDC)),
+    mov_rcx(va(STR_K32_LOWER)),
+    mov_rax(va(IAT_LL)), CALL_RAX_MEM,
+    b"\x48\x89\xc1", mov_rdx(va(STR_GETPID)),   # mov rcx, rax
     mov_rax(va(IAT_GPA)), CALL_RAX_MEM,
     mov_rcx(va(SLOTS)), b"\x48\x89\x41\x08",     # mov [rcx+8], rax
     mov_rax(ENC), mov_rdx(KEY), b"\x48\x31\xd0", # xor rax, rdx
@@ -64,6 +70,16 @@ entry = b"".join([
 ])
 
 main = b"".join([
+    b"\x48\x83\xec\x28",
+    mov_rax(va(SLOTS)),
+    b"\xff\x50\x08",                             # call [rax+8]
+    mov_rcx(va(SLOTS)),
+    b"\x48\x03\x41\x10",                         # add rax, [rcx+0x10]
+    b"\x48\x83\xc4\x28",
+    b"\xc3",
+])
+main += b"\xcc" * (0x40 - len(main))
+main += b"".join([
     b"\x48\x83\xec\x28",
     mov_rax(va(SLOTS)),
     b"\x48\x8b\x48\x10",                         # mov rcx, [rax+0x10]
@@ -94,7 +110,8 @@ for i, (n, off) in enumerate(names):
 put(0x80, b"KERNEL32.dll\x00")
 put(0x100, b"user32.dll\x00")
 put(0x110, b"MessageBoxA\x00")
-put(0x120, b"GetDC\x00")
+put(0x120, b"GetCurrentProcessId\x00")
+put(0x140, b"kernel32.dll\x00")
 
 sections = [
     (b".text", TEXT, 0x1000, entry, 0x60000020),
