@@ -1,0 +1,26 @@
+# User names of pseudo C temporaries are stored by where the variable is
+# first set from an expression ("@<address>.<k>"), not by the printer's
+# tN: a name survives other lift options that renumber or rename the
+# printer's variables. Here: renamed without debug info (t4), shown with it
+# (where the printer calls the variable `total`). Variables declared where
+# they are set (`uint64_t t1 = ...`) can be renamed.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/optimized.c -o %t/o.so
+# RUN: kraftwerk-server %t/o.so --debug-info=off --tool=lift --tool-args='{"addr":"sum_list","view":"c"}' | FileCheck %s --check-prefix=RAW
+# RAW: t4 = *(uint32_t *){{.*}} + t2;
+# RAW-NOT: var keys
+# RUN: kraftwerk-server %t/o.so --debug-info=off --tool=rename_variables --tool-args='{"addr":"sum_list","names":{"t4":"acc"}}' | FileCheck %s --check-prefix=REN
+# REN: t4 -> acc
+# RUN: kraftwerk-server %t/o.so --tool=lift --tool-args='{"addr":"sum_list","view":"c"}' | FileCheck %s --check-prefix=DEBUG
+# DEBUG: int sum_list(struct item *head, int limit) {
+# DEBUG: acc = *(uint32_t *){{.*}} + t1;
+# DEBUG-NOT: total
+# RUN: kraftwerk-server %t/o.so --debug-info=off --tool=lift --tool-args='{"addr":"sum_list","view":"c"}' | FileCheck %s --check-prefix=AGAIN
+# AGAIN: acc = *(uint32_t *){{.*}} + t2;
+
+# RUN: clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/apitable.c -o %t/a.so
+# RUN: kraftwerk-server %t/a.so --tool=rename_variables --tool-args='{"addr":"count_up","names":{"t1":"next","rdi":"fill"}}'
+# RUN: kraftwerk-server %t/a.so --tool=lift --tool-args='{"addr":"count_up","view":"c"}' | FileCheck %s --check-prefix=INLINE
+# INLINE: uint64_t count_up(uint64_t fill) {
+# INLINE: uint64_t next = g_count + 1;
+# INLINE-NEXT: g_count = next;

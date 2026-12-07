@@ -365,8 +365,13 @@ std::vector<DebugDownload> service::debugDownloads(const DebugLocation &loc,
     if (base.empty())
       return out;
     std::string key = pdbStoreKey(loc);
-    for (const std::string &s : symbolServers)
+    // The PDB, else its compressed copy (name.pd_).
+    for (const std::string &s : symbolServers) {
       out.push_back({url(s, base + "/" + key + "/" + base), pathJoin(dir, base, key, base)});
+      std::string packed = base;
+      packed.back() = '_';
+      out.push_back({url(s, base + "/" + key + "/" + packed), pathJoin(dir, base, key, base), true});
+    }
   } else if (loc.kind == DebugLocation::Kind::Dwarf && loc.buildId.size() > 2) {
     for (const std::string &s : debuginfodServers)
       out.push_back({url(s, "buildid/" + loc.buildId + "/debuginfo"),

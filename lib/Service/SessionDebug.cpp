@@ -142,6 +142,18 @@ std::string Session::registerVarsAt(uint64_t addr) const {
   return out;
 }
 
+std::vector<std::string> Session::registerVarNamesAt(uint64_t addr) const {
+  std::vector<std::string> out;
+  auto imp = debugImport();
+  if (!imp)
+    return out;
+  auto it = std::lower_bound(imp->varLocs.begin(), imp->varLocs.end(), addr,
+                             [](const DebugImport::VarLoc &v, uint64_t a) { return v.lo < a; });
+  for (; it != imp->varLocs.end() && it->lo == addr; ++it)
+    out.push_back(it->name);
+  return out;
+}
+
 std::string Session::SourceLine::text() const {
   llvm::StringRef p(path);
   size_t slash = p.find_last_of("/\\");
@@ -184,6 +196,18 @@ std::string Session::downloadDebugInfo(DebugProgress *progress) {
         return "cancelled";
       errors += d.url + ": " + err + "; ";
       continue;
+    }
+    if (d.compressed) {
+      if (progress)
+        progress->setPhase("unpacking", 0);
+      std::string unpacked = d.path + ".unpacked", cabErr;
+      bool ok = extractCab(part, unpacked, cabErr);
+      llvm::sys::fs::remove(part);
+      if (!ok || llvm::sys::fs::rename(unpacked, part)) {
+        llvm::sys::fs::remove(unpacked);
+        errors += d.url + ": " + (cabErr.empty() ? std::string("cannot unpack") : cabErr) + "; ";
+        continue;
+      }
     }
     // Keep only a file that belongs to the binary.
     DebugCandidate c = checkDebugFile(debugLocation(), filePath, part);
@@ -248,7 +272,7 @@ std::string Session::loadDebugInfoImpl(const std::string &path, bool force, bool
   }
   // The converted import from the project's cache while the debug file,
   // the binary and the converter stay the same.
-  constexpr int kDebugImportFormat = 3;
+  constexpr int kDebugImportFormat = 4;
   std::string key = file + "|" + fileStamp(file) + "|" + fileStamp(filePath) + "|" +
                     kraftwerk::kVersion + "|debug-format " + std::to_string(kDebugImportFormat) +
                     (loc.found ? "" : "|force");

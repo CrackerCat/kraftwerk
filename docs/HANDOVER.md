@@ -4,7 +4,7 @@ Start here in a new session, then read `docs/design.md`.
 
 ## Status in one paragraph
 
-Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md), and in session 11 Mach-O, a security review, CVE matching against a binary (guards proven with Z3, struct layouts from DWARF, source or the code itself) and names for parameters and variables in the pseudo C. 150 lit tests at 2026-12-07 (149 pass and 1 unsupported in `build`) (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
+Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md), and in session 11 Mach-O, a security review, CVE matching against a binary (guards proven with Z3, struct layouts from DWARF, source or the code itself) and names for parameters and variables in the pseudo C. 153 lit tests at 2026-12-07 (152 pass and 1 unsupported in `build`) (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
 
 ## Todo
 
@@ -633,6 +633,41 @@ unpacking, Studio view.
   registers, unchanged), Apple arm64. Test `summary-variadic.test`
   (`Inputs/variadic.c`). Studio: Esc / Alt+Left / Alt+Right into another
   function now show its lift, as Go to does.
+- Calls through function pointers: an unknown callee takes the argument
+  registers the caller sets as a C prefix (convention order, no gaps),
+  ending before a register that is undefined or that an earlier call
+  left (a call result in a register it does not return in); a register
+  as it came in past the last one set is not passed. On the LLVM side
+  the same with `freeze(poison)` (through phis and selects) and without
+  the target's own base (`call [rcx+0x18]`). A jump through a pointer
+  loaded from a non-indexed address with the frame gone is a tail call
+  (signature: `tailTarget`; C view: `rewriteImportTailJumps` makes it a
+  call and a return). Test `indirect-calls.test` (`Inputs/apitable.c`).
+- Writable data by name in the C view (`nameDataGlobals`): constant load
+  and store addresses and call arguments in writable, non-RELRO memory
+  become external globals typed by their first access (`g_tm_api = x`,
+  `&g_scratch`): the user's name, else the symbol, else `g_<address>`.
+  Typed globals (user, debug info) keep their own naming.
+- Debug info: register variables name pseudo C temporaries
+  (`nameRegisterVars`, `LiftRequest::registerVarsFrom`): a line `tN = ...`
+  whose instruction ends where exactly one variable's register range
+  starts. Inlined code's register variables are imported too (DWARF
+  `DW_TAG_inlined_subroutine` children, PDB S_LOCAL inside
+  S_INLINESITE; debug-import format 4). Symbol servers: `name.pd_`
+  (a cabinet) is tried after `name.pdb` and unpacked (`extractCab`:
+  MSZIP and stored here, LZX/Quantum through cabextract, 7z or bsdtar).
+  Tests `debuginfo-inlined.test`, `debuginfo-optimized.test`,
+  `debuginfo-download.test` (`Inputs/makecab.py`).
+- Variable names survive other lift options: a temporary's user name is
+  stored under `@<address>.<k>` (`stableVarKeys`: the line that first
+  sets it from an expression, else its first copy), parameters and stack
+  slots under their printer names as before; `resolveVarNames` maps them
+  to the printer names of the text shown. The lift tool's C text carries
+  the keys in a `; var keys:` line it removes before showing; Studio
+  sends the shown text's line addresses (`addrs`) with a rename.
+  Variables declared where they are set (`T x = ...`) can be renamed.
+  Limit: a loop variable made only of copies (a phi) keys by its first
+  copy, which other options can move. Test `var-names-stable.test`.
 - The printer types other integer widths (i33/i65 trip counts: was a
   `()` cast) and 256/512-bit vectors as C23 `unsigned _BitInt(N)`
   (was `UNSUPPORTED` for `bitcast <32 x i8> to <2 x i128>` and its
@@ -652,10 +687,9 @@ unpacking, Studio view.
    variable (and on a keyword: status message only), the CVE pane's file
    dialog and "where it matches", the naming panel with "(kept)" and
    variable counts, the AArch64 toolbar labels.
-2. **Variable names, robust keys**: key temporaries by the instruction
-   that defines them (the line's address plus position) instead of the
-   printer's `tN`, so names survive other lift options; then variable
-   types (retype a parameter as `char *`, a struct pointer), names in the
+2. **Variable names**: robust keys done (2026-12-07, above). Next:
+   variable types for temporaries (retype one as `char *`, a struct
+   pointer; parameters go through the function's prototype), names in the
    mach/LLVM views, and locals in the DEX pseudo-Java.
 3. **CVE matching**: use the removed (vulnerable) guard as evidence for
    "vulnerable", also under inferred layouts; locate changed functions in

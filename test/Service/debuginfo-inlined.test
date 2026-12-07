@@ -1,0 +1,14 @@
+# Debug info: register-held variables of inlined code (DWARF
+# DW_TAG_inlined_subroutine children, PDB S_LOCAL inside S_INLINESITE)
+# show in the listing and name pseudo C temporaries, like the function's
+# own. Their stack homes are not the function's variables.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O2 -g -shared -fPIC -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld %S/../Inputs/inlined.c -o %t/i.so
+# RUN: kraftwerk-server %t/i.so --tool=disassemble --tool-args='{"addr":"sum_clamped","count":120}' | FileCheck %s --check-prefix=LIST
+# RUN: clang --target=x86_64-pc-windows-msvc -O2 -g -gcodeview -c %S/../Inputs/inlined.c -o %t/i.obj
+# RUN: lld-link /nologo /debug /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/i.obj /out:%t/i.exe /pdb:%t/i.pdb
+# RUN: kraftwerk-server %t/i.exe --debug-info=auto --tool=disassemble --tool-args='{"addr":"sum_clamped","count":120}' | FileCheck %s --check-prefix=LIST
+# LIST: ; v in r{{[0-9]+}}d
+# LIST: ; scaled in r{{[0-9]+}}d
+# RUN: kraftwerk-server %t/i.so --tool=lift --tool-args='{"addr":"sum_clamped","view":"c"}' | FileCheck %s --check-prefix=PSEUDO
+# PSEUDO: scaled = *(uint32_t *){{.*}} * 3 + 1;

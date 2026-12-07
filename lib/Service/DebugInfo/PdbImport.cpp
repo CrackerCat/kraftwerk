@@ -993,7 +993,9 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
           proc->pendingLocal = false;
         lastLocal.reset();
         if (auto l = SymbolDeserializer::deserializeAs<LocalSym>(sym)) {
-          if (inBody())
+          // Register ranges also inside inline sites (inlined code's
+          // variables); stack homes only for the function's own.
+          if (proc && depth >= 1)
             lastLocal = {l->Name.str(), 0};
           bool param = (l->Flags & LocalSymFlags::IsParameter) != LocalSymFlags::None;
           if (proc && depth == 1 && param)
@@ -1028,7 +1030,7 @@ std::optional<DebugImport> dbg::importPdb(StringRef path, const BinaryImage &ima
         break;
       case S_DEFRANGE_REGISTER:
         // Lives in a register over a range, less its gaps (optimized code).
-        if (inBody() && lastLocal) {
+        if (proc && depth >= 1 && lastLocal) {
           if (auto d = SymbolDeserializer::deserializeAs<DefRangeRegisterSym>(sym)) {
             std::string where = regName(d->Hdr.Register);
             if (auto lo = r.address(d->Range.ISectStart, d->Range.OffsetStart)) {

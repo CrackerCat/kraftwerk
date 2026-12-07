@@ -35,6 +35,16 @@
 # The right file: stored in the symsrv layout and loaded.
 # RUN: %python %S/../Inputs/serve.py --map /x.pdb=%t/served.pdb -- kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=http://127.0.0.1:{PORT}/sym --download-dir=%t/dl --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=GOT
 # GOT: downloaded and loaded PDB: {{.*}}dl{{[/\\]}}x.pdb{{[/\\]}}{{[0-9A-F]+}}{{[/\\]}}x.pdb: 8 functions, 2 globals
+# Only the compressed copy (name.pd_, an MSZIP cabinet) on the server:
+# unpacked, checked and stored as x.pdb.
+# RUN: %python %S/../Inputs/makecab.py %t/served.pdb %t/served.pd_ x.pdb
+# RUN: %python %S/../Inputs/serve.py --map /x.pd_=%t/served.pd_ -- kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=http://127.0.0.1:{PORT}/sym --download-dir=%t/dlc --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=PACKED
+# PACKED: downloaded and loaded PDB: {{.*}}dlc{{[/\\]}}x.pdb{{[/\\]}}{{[0-9A-F]+}}{{[/\\]}}x.pdb: 8 functions, 2 globals
+# A broken cabinet is not kept.
+# RUN: %python -c "open(r'%t/bad.pd_','wb').write(b'MSCF' + bytes(60))"
+# RUN: %python %S/../Inputs/serve.py --map /x.pd_=%t/bad.pd_ -- kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-server=http://127.0.0.1:{PORT}/sym --download-dir=%t/dlb --tool=download_debug_info --tool-args='{"user_asked":true}' | FileCheck %s --check-prefix=BADCAB
+# BADCAB: error: download failed: {{.*}}x.pd_: {{corrupt|truncated}} cabinet
+# RUN: not ls %t/dlb/x.pdb/*/x.pdb
 # Found there on the next open (no server needed).
 # RUN: kraftwerk-server %t/b/x.exe --no-system-debug-paths --symbol-store=%t/dl --tool=debug_info | FileCheck %s --check-prefix=STORED
 # STORED: debug info: PDB (loaded)

@@ -6,10 +6,14 @@
 
 #include "kraftwerk/Service/VarNames.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 
+#include <algorithm>
 #include <cctype>
+#include <optional>
+#include <tuple>
 #include <set>
 
 using namespace llvm;
@@ -124,6 +128,26 @@ std::vector<std::string> kraftwerk::service::pseudoVariables(StringRef text) {
         add(declName(d));
     }
   }
+  // Variables declared where they are first set: "T name = ...;",
+  // "T *name = ...;" (two or more words before the name, no punctuation).
+  {
+    SmallVector<StringRef> lines;
+    body.split(lines, '\n');
+    for (size_t li = 1; li < lines.size(); ++li) {
+      StringRef t = lines[li].trim();
+      size_t eq = t.find(" = ");
+      if (eq == StringRef::npos)
+        continue;
+      StringRef lhs = t.take_front(eq);
+      if (lhs.find_first_of("()[]=,.-+&|^!<>?:;\"'") != StringRef::npos)
+        continue;
+      StringRef name = declName(lhs);
+      StringRef type = lhs.drop_back(name.size()).rtrim();
+      if (name.empty() || type.empty() || type.starts_with("return") || type.starts_with("case"))
+        continue;
+      add(name);
+    }
+  }
   // Stack slots wherever they appear.
   for (size_t i = 0; i < body.size();) {
     if (!identStart(body[i]) || (i && identChar(body[i - 1]))) {
@@ -141,6 +165,156 @@ std::vector<std::string> kraftwerk::service::pseudoVariables(StringRef text) {
     i = j;
   }
   return out;
+}
+
+std::map<std::string, std::string>
+kraftwerk::service::stableVarKeys(StringRef raw, ArrayRef<uint64_t> lineAddrs) {
+  std::map<std::string, std::string> keys;
+  size_t start = mainStart(raw);
+  if (start == StringRef::npos)
+    return keys;
+  SmallVector<StringRef> lines;
+  raw.split(lines, '\n');
+  size_t first = size_t(std::count(raw.begin(), raw.begin() + start, '\n'));
+  // Parameters are stable: the signature's names.
+  std::set<std::string> params;
+  {
+    StringRef sig = lines[first];
+    std::vector<std::string> sv = pseudoVariables(raw.substr(start, sig.size() + 1));
+    params.insert(sv.begin(), sv.end());
+  }
+  auto stable = [&](StringRef n) {
+    if (params.count(n.str()))
+      return true;
+    for (StringRef pre : {"local_", "arg_"})
+      if (n.starts_with(pre))
+        return true;
+    return false;
+  };
+  // Where an identifier is set: `name = ` (or `op= `) with only a type (or
+  // nothing) before it on the line.
+  auto setsAt = [](StringRef t, StringRef n) -> std::optional<size_t> {
+    size_t from = 0;
+    while (true) {
+      size_t p = t.find(n, from);
+      if (p == StringRef::npos)
+        return std::nullopt;
+      from = p + 1;
+      if (p && identChar(t[p - 1]))
+        continue;
+      size_t e = p + n.size();
+      if (e < t.size() && identChar(t[e]))
+        continue;
+      StringRef rest = t.drop_front(e);
+      static const char *ops[] = {" = ", " += ", " -= ", " |= ", " &= ", " ^= ", " *= ", " <<= ", " >>= "};
+      bool assign = false;
+      for (const char *op : ops)
+        assign |= rest.starts_with(op);
+      if (!assign)
+        continue;
+      if (t.take_front(p).find_first_of("()[]=,.-+&|^!<>?:;\"'") != StringRef::npos)
+        continue;
+      return p;
+    }
+  };
+  struct Seen {
+    uint64_t addr;
+    size_t line, col;
+    std::string name;
+  };
+  std::vector<Seen> seen;
+  for (const std::string &v : pseudoVariables(raw)) {
+    if (stable(v))
+      continue;
+    // The first line that sets it from an expression (a copy `v = w;`
+    // sits where control flow merges, which other options move), else the
+    // first copy, else the first line using it.
+    std::optional<Seen> at, copy, any;
+    for (size_t li = first + 1; li < lines.size() && li < lineAddrs.size() && !at; ++li) {
+      if (!lineAddrs[li])
+        continue;
+      StringRef t = lines[li].trim();
+      if (auto c = setsAt(t, v)) {
+        StringRef rhs = t.drop_front(*c + v.size()).ltrim();
+        rhs = rhs.drop_until([](char ch) { return ch == ' '; }).trim().rtrim(';').trim();
+        if (rhs.starts_with("(") && rhs.contains(')') && !rhs.ends_with(")"))
+          rhs = rhs.drop_front(rhs.find(')') + 1).trim(); // a cast
+        bool isCopy = !rhs.empty() && all_of(rhs, [](char ch) { return identChar(ch); });
+        if (!isCopy)
+          at = Seen{lineAddrs[li], li, *c, v};
+        else if (!copy)
+          copy = Seen{lineAddrs[li], li, *c, v};
+      } else if (!any)
+        for (size_t p = t.find(v); p != StringRef::npos; p = t.find(v, p + 1))
+          if ((!p || !identChar(t[p - 1])) && (p + v.size() >= t.size() || !identChar(t[p + v.size()]))) {
+            any = Seen{lineAddrs[li], li, p, v};
+            break;
+          }
+    }
+    if (at || copy || any)
+      seen.push_back(at ? *at : copy ? *copy : *any);
+  }
+  llvm::sort(seen, [](const Seen &a, const Seen &b) {
+    return std::tie(a.addr, a.line, a.col) < std::tie(b.addr, b.line, b.col);
+  });
+  for (size_t i = 0; i < seen.size(); ++i) {
+    unsigned k = 0;
+    for (size_t j = i; j > 0 && seen[j - 1].addr == seen[i].addr; --j)
+      ++k;
+    keys[seen[i].name] = "@" + utohexstr(seen[i].addr, true) + "." + std::to_string(k);
+  }
+  return keys;
+}
+
+std::map<std::string, std::string>
+kraftwerk::service::resolveVarNames(const std::map<std::string, std::string> &stored,
+                                    const std::map<std::string, std::string> &keys) {
+  std::map<std::string, std::string> out;
+  std::map<std::string, std::string> byKey;
+  for (const auto &[printer, key] : keys)
+    byKey[key] = printer;
+  for (const auto &[k, name] : stored) {
+    if (StringRef(k).starts_with("@")) {
+      if (auto it = byKey.find(k); it != byKey.end())
+        out[it->second] = name;
+    } else if (!keys.count(k)) {
+      out[k] = name; // a parameter, a stack slot (or a key from before)
+    }
+  }
+  return out;
+}
+
+std::string kraftwerk::service::storedVarKey(const std::string &printerName,
+                                             const std::map<std::string, std::string> &keys) {
+  auto it = keys.find(printerName);
+  return it == keys.end() ? printerName : it->second;
+}
+
+std::string kraftwerk::service::varKeysLine(const std::map<std::string, std::string> &keys) {
+  if (keys.empty())
+    return "";
+  std::string s = "; var keys:";
+  for (const auto &[p, k] : keys)
+    s += " " + p + "=" + k;
+  return s + "\n";
+}
+
+std::map<std::string, std::string> kraftwerk::service::parseVarKeys(std::string &text) {
+  std::map<std::string, std::string> keys;
+  size_t at = text.rfind("; var keys:");
+  if (at == std::string::npos || (at && text[at - 1] != '\n'))
+    return keys;
+  size_t eol = text.find('\n', at);
+  StringRef line = StringRef(text).slice(at + 11, eol == std::string::npos ? text.size() : eol);
+  SmallVector<StringRef> parts;
+  line.split(parts, ' ', -1, false);
+  for (StringRef p : parts) {
+    auto [n, k] = p.split('=');
+    if (!n.empty() && k.starts_with("@"))
+      keys[n.str()] = k.str();
+  }
+  text.erase(at, eol == std::string::npos ? std::string::npos : eol - at + 1);
+  return keys;
 }
 
 std::map<std::string, std::string>

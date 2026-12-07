@@ -276,7 +276,12 @@ std::string liftToolText(ToolContext &ctx, const json::Object &a) {
                    if (llvm::StringRef(d.message).starts_with("C signature") ||
                        llvm::StringRef(d.message).contains("devirtualized"))
                      sig += "; " + d.message + "\n";
-                 std::string text = sig + viewOf(r, view).text + liftSummary(r);
+                 std::string text = sig + viewOf(r, view).text;
+                 // The C view's stable variable keys (VarNames.h), for the
+                 // user's names; removed before the text is shown.
+                 if (view == "c")
+                   text += varKeysLine(stableVarKeys(r.pseudoC.text, r.pseudoC.lineAddrs));
+                 text += liftSummary(r);
                  if (!(ctx.cancel && ctx.cancel->load()))
                    ctx.session.storeLift(key, addr, deps, text);
                  return text;
@@ -308,6 +313,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText,
       }
       return sp->nameAt(t);
     };
+    req.registerVarsFrom = [sp](uint64_t t) { return sp->registerVarNamesAt(t); };
   }
   std::string view = argStr(a, "view", "llvm_o2");
   req.wantLLVM = wantText && view == "llvm";
@@ -1133,7 +1139,9 @@ std::vector<Tool> makeTools() {
                [](ToolContext &ctx, const json::Object &a) {
                  std::string text = liftToolText(ctx, a);
                  if (argStr(a, "view", "llvm_o2") == "c") {
-                   text = applyVarNames(text, ctx.session.varNames(argAddr(ctx, a, "addr")));
+                   auto keys = parseVarKeys(text);
+                   text = applyVarNames(
+                       text, resolveVarNames(ctx.session.varNames(argAddr(ctx, a, "addr")), keys));
                    if (argBool(a, "self_contained", false))
                      if (const TypeLibrary *lib = TypeLibrary::get(ctx.session.typeLibraryName())) {
                        std::vector<uint64_t> addrs;
@@ -1474,7 +1482,9 @@ std::vector<Tool> makeTools() {
                                               {"description", "current name -> new name"},
                                               {"additionalProperties", json::Object{{"type", "string"}}}}},
                        {"abi", prop("string", "calling convention of the lift (default: the binary's)")},
-                       {"pseudo", prop("string", "the pseudo C as shown (Studio); default: lifted here")}},
+                       {"pseudo", prop("string", "the pseudo C as shown (Studio); default: lifted here")},
+                       {"addrs", json::Object{{"type", "array"}, {"items", json::Object{{"type", "string"}}},
+                                              {"description", "with pseudo: its line addresses (one per line, \"\" for none), so names survive other lift options"}}}},
                       {"addr", "names"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
@@ -1487,18 +1497,38 @@ std::vector<Tool> makeTools() {
                  for (const char *k : {"abi", "resolve", "mba", "devirtualize", "snapshot", "callee_arity", "returns"})
                    if (const json::Value *v = a.get(k))
                      la[k] = *v;
-                 std::map<std::string, std::string> cur = ctx.session.varNames(addr);
+                 std::map<std::string, std::string> stored = ctx.session.varNames(addr), cur;
+                 std::map<std::string, std::string> keys;
                  std::string raw;
                  if (auto shown = a.getString("pseudo")) {
                    // The pseudo C the user sees (Studio's lift options):
-                   // back to the printer's names.
+                   // back to the printer's names. Its line addresses
+                   // (`addrs`) give the variables' stable keys.
+                   std::vector<uint64_t> addrs;
+                   if (const json::Array *as = a.getArray("addrs"))
+                     for (const json::Value &v : *as)
+                     {
+                       llvm::StringRef t = v.getAsString().value_or("");
+                       uint64_t n = 0;
+                       if (!t.consume_front("0x") || t.getAsInteger(16, n))
+                         n = 0;
+                       addrs.push_back(n);
+                     }
+                   // Parameters and stack slots back to the printer's
+                   // names; temporaries keep the names shown: their lines
+                   // (and so their keys) are the same, a stored key names
+                   // the variable as shown.
                    std::map<std::string, std::string> inverse;
-                   for (const auto &[k, v] : cur)
-                     inverse[v] = k;
+                   for (const auto &[k, v] : stored)
+                     if (!llvm::StringRef(k).starts_with("@"))
+                       inverse[v] = k;
                    raw = applyVarNames(*shown, inverse);
+                   keys = stableVarKeys(raw, addrs);
                  } else {
                    raw = liftToolText(ctx, la);
+                   keys = parseVarKeys(raw);
                  }
+                 cur = resolveVarNames(stored, keys);
                  std::vector<std::string> vars = pseudoVariables(raw);
                  if (vars.empty())
                    throw ToolError{"no pseudo C variables at " + hex(addr) + " (is it a function? an abi is needed)"};
@@ -1511,12 +1541,14 @@ std::vector<Tool> makeTools() {
                      errors += k.str() + ": the new name must be a string\n";
                  }
                  std::map<std::string, std::string> next = planVarRenames(raw, cur, request, out, errors);
+                 // Stored under the stable keys (a temporary's survives
+                 // other lift options).
                  for (const auto &[pk, pn] : cur)
                    if (!next.count(pk))
-                     ctx.session.setVarName(addr, pk, "");
+                     ctx.session.setVarName(addr, storedVarKey(pk, keys), "");
                  for (const auto &[pk, pn] : next)
                    if (!cur.count(pk) || cur[pk] != pn)
-                     ctx.session.setVarName(addr, pk, pn);
+                     ctx.session.setVarName(addr, storedVarKey(pk, keys), pn);
                  if (ctx.emit && out.size())
                    ctx.emit("annotate", json::Object{{"addr", hex(addr)}, {"vars", true}});
                  if (!errors.empty() && out.empty())

@@ -17,3 +17,9 @@
 # CHECK-NEXT:   ; head in [[HEAD:r[a-z]+]], it in [[HEAD]], limit in e{{[a-z]+}}
 # CHECK-NEXT:   0x
 # DWARF:        ; total in e{{[a-z]+}}
+
+# The pseudo C names a temporary after the register variable whose range
+# starts right after the instruction that sets it.
+# RUN: kraftwerk-server %t/o.so --tool=lift --tool-args='{"addr":"sum_list","view":"c"}' | FileCheck %s --check-prefix=PSEUDO
+# PSEUDO: int sum_list(struct item *head, int limit) {
+# PSEUDO: total = *(uint32_t *){{.*}} + t1;

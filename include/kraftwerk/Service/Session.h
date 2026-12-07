@@ -275,6 +275,8 @@ public:
   /// Debug info: the variables that start living in a register at `addr`
   /// ("i in edi, p in rsi"; empty if none).
   std::string registerVarsAt(uint64_t addr) const;
+  /// The names of the variables whose register ranges start at `addr`.
+  std::vector<std::string> registerVarNamesAt(uint64_t addr) const;
 
 private:
   void locateDebug();

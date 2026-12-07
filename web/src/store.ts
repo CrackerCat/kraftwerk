@@ -524,7 +524,9 @@ export function reloadLift() {
  *  tool, checked against the text shown); the tool's message on failure. */
 export async function renameVariable(func: bigint, from: string, to: string): Promise<string | null> {
   const shown = state.lift?.result?.pseudoC?.text;
-  const out = await api.tool('rename_variables', { addr: hex(func), names: { [from]: to }, ...(shown ? { pseudo: shown } : {}) });
+  // its line addresses: names are kept by where a variable is set
+  const addrs = state.lift?.result?.pseudoC?.addrs;
+  const out = await api.tool('rename_variables', { addr: hex(func), names: { [from]: to }, ...(shown ? { pseudo: shown, ...(addrs ? { addrs } : {}) } : {}) });
   if (!out.startsWith('renamed') || out.includes('not renamed:')) return out.replace(/^error:\s*/, '');
   reloadLift();
   return null;

@@ -63,6 +63,7 @@ add_mlir_library(KraftwerkService
   DebugInfo/Import.cpp
   DebugInfo/PdbImport.cpp
   DebugInfo/DwarfImport.cpp
+  DebugInfo/Cab.cpp
   TypeLibrary.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/TypeLibraryData.c
   Session.cpp

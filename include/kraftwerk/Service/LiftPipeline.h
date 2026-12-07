@@ -51,6 +51,10 @@ struct LiftRequest {
   SummaryLookup callees;
   /// Names for call targets in the C view (user names); empty: symbols.
   std::function<std::string(uint64_t)> nameOf;
+  /// Debug info: the variables a register holds from `addr` on (location
+  /// ranges that start there). A pseudo C temporary set by the instruction
+  /// just before gets the name.
+  std::function<std::vector<std::string>(uint64_t addr)> registerVarsFrom;
   /// Called with the module holding the final, simplified mach function
   /// (what the mach view prints), before export: for analyses that need
   /// the IR itself (CVE guards). The module dies after runLift.

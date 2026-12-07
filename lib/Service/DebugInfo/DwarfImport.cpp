@@ -764,20 +764,21 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
       }
     }
   unsigned unplaced = 0;
-  // A function's stack variables (not those of inlined copies).
+  // A function's stack variables (not those of inlined copies), and the
+  // register ranges of its variables and of inlined code's.
   auto stackVars = [&](DWARFDie fn, uint64_t lo) {
     std::optional<Base> fb;
     if (auto a = fn.find(dwarf::DW_AT_frame_base))
       if (auto blk = a->getAsBlock())
         fb = singleBase(*blk, true);
-    std::vector<DWARFDie> work{fn};
+    std::vector<std::pair<DWARFDie, bool>> work{{fn, false}}; // (scope, inlined)
     while (!work.empty()) {
-      DWARFDie d = work.back();
+      auto [d, inlined] = work.back();
       work.pop_back();
       for (DWARFDie c : d.children()) {
         dwarf::Tag t = c.getTag();
-        if (t == dwarf::DW_TAG_lexical_block) {
-          work.push_back(c);
+        if (t == dwarf::DW_TAG_lexical_block || t == dwarf::DW_TAG_inlined_subroutine) {
+          work.push_back({c, inlined || t == dwarf::DW_TAG_inlined_subroutine});
           continue;
         }
         bool param = t == dwarf::DW_TAG_formal_parameter;
@@ -825,7 +826,7 @@ std::optional<DebugImport> dbg::importDwarf(StringRef path, const BinaryImage &i
           else if (loc->reg != b->reg || loc->off != b->off)
             conflict = true;
         }
-        if (param || !loc || conflict)
+        if (param || inlined || !loc || conflict)
           continue; // parameters are named by the prototype
         std::optional<int64_t> at;
         if (loc->reg == ~0u) { // DW_OP_fbreg

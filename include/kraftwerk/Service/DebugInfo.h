@@ -101,7 +101,14 @@ std::string pdbStoreKey(const DebugLocation &loc);
 /// DIR/.build-id/xx/rest.debug). Empty when there is nothing to ask for.
 struct DebugDownload {
   std::string url, path;
+  /// A symbol server's compressed copy (`name.pd_`, a cabinet): unpacked
+  /// with extractCab after the download.
+  bool compressed = false;
 };
+/// The (first) file of a Microsoft cabinet at `cabPath` into `outPath`:
+/// MSZIP or stored folders here, LZX and Quantum through an installed
+/// cabextract, 7z or bsdtar. False with `err` on failure.
+bool extractCab(llvm::StringRef cabPath, llvm::StringRef outPath, std::string &err);
 std::vector<DebugDownload> debugDownloads(const DebugLocation &loc,
                                           const std::vector<std::string> &symbolServers,
                                           const std::vector<std::string> &debuginfodServers,

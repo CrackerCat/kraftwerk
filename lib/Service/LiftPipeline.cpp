@@ -7,6 +7,9 @@
 #include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/PseudoC.h"
+#include "kraftwerk/Service/Disassembler.h"
+#include "kraftwerk/Service/VarNames.h"
+#include "llvm/Support/Regex.h"
 #include "kraftwerk/Service/TypeLibrary.h"
 #include "kraftwerk/Service/LLVMMBA.h"
 
@@ -989,6 +992,23 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       }
       return llvm::formatv("stub at {0:x}", t).str();
     }
+    // A tail call through a function pointer (`return a->fn(x)`): the
+    // frame is gone (rsp as on entry) and the target is loaded from an
+    // address that is not indexed (a jump table's is base + i * size).
+    auto oSp = offsetFrom(j.getState()[kSp], entryRsp);
+    if (oSp && *oSp == 0)
+      if (auto ld = j.getTarget().getDefiningOp<mach::LoadOp>()) {
+        Value a = ld.getAddr();
+        if (auto add = a.getDefiningOp<arith::AddIOp>()) {
+          APInt c;
+          a = matchPattern(add.getRhs(), m_ConstantInt(&c)) ? add.getLhs()
+              : matchPattern(add.getLhs(), m_ConstantInt(&c)) ? add.getRhs()
+                                                              : Value();
+        }
+        if (a && !a.getDefiningOp<arith::MulIOp>() && !a.getDefiningOp<arith::ShLIOp>() &&
+            !a.getDefiningOp<arith::AddIOp>())
+          return std::string("tail");
+      }
     return std::string("unresolved jump");
   };
 
@@ -1599,8 +1619,44 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         push(state[kRet]);
       }
     } else {
+      // An unknown callee takes the arguments the caller sets, as a
+      // prefix in convention order (C passes no gaps): the GPRs up to the
+      // last one set, the vector registers likewise, other argument
+      // registers (al, upper halves) when set. A register left as it came
+      // in after the last one set is not passed: a pass-through of the
+      // caller's own trailing argument is lost (as in the variadic case).
+      // Garbage: undefined, or what an earlier call left in a register it
+      // does not return in; no argument comes after it.
+      auto garbage = [&](unsigned reg) {
+        Value v = state[reg];
+        if (isa_and_nonnull<mach::UndefOp>(v.getDefiningOp()))
+          return true;
+        if (auto r = dyn_cast<OpResult>(v))
+          if (isa<mach::CallOp>(r.getOwner()) && r.getResultNumber() == reg &&
+              reg != kRet && (ci.fpRets.empty() || reg != ci.fpRets[0]) &&
+              !ci.calleeSaved.test(reg))
+            return true;
+        return false;
+      };
+      auto set = [&](unsigned reg) {
+        if (garbage(reg))
+          return false;
+        auto a = dyn_cast<BlockArgument>(state[reg]);
+        return !(a && a.getOwner() == &entry && a.getArgNumber() == reg);
+      };
+      auto prefix = [&](const std::vector<unsigned> &regs) {
+        unsigned last = 0;
+        for (unsigned j = 0; j < regs.size() && !garbage(regs[j]); ++j)
+          if (set(regs[j]))
+            last = j + 1;
+        for (unsigned j = 0; j < last; ++j)
+          push(state[regs[j]]);
+      };
+      prefix(intArgs);
+      prefix(fpArgs);
       for (unsigned i = 0; i < kNumStateValues; ++i)
-        if (ci.arguments.test(i))
+        if (ci.arguments.test(i) && !llvm::is_contained(intArgs, i) &&
+            !llvm::is_contained(fpArgs, i) && set(i))
           push(state[i]);
     }
     push(state[kSp]);
@@ -2580,6 +2636,137 @@ static std::optional<Prototype> calleePrototype(const PrototypeDB &db, const llv
   return p;
 }
 
+/// Debug info's register-held variables as names of pseudo C temporaries:
+/// a line `tN = ...` (or `T tN = ...`) at address A whose instruction ends
+/// where exactly one variable's register range starts names tN after it.
+/// One temporary per name (another assignment to the same variable in SSA
+/// form keeps its tN), not a name the text already uses.
+void nameRegisterVars(std::string &text, const std::vector<uint64_t> &lineAddrs,
+                      const BinaryImage &image,
+                      const std::function<std::vector<std::string>(uint64_t)> &varsFrom) {
+  static const llvm::Regex assign("^[ \t]*([A-Za-z_][A-Za-z0-9_ ]*[ *])?(t[0-9]+) = ");
+  Disassembler dis;
+  std::map<std::string, std::string> names;
+  std::set<std::string> givenTo;
+  llvm::SmallVector<llvm::StringRef> lines;
+  llvm::StringRef(text).split(lines, '\n');
+  std::set<std::string> idents; // identifiers the text already uses
+  {
+    static const llvm::Regex ident("[A-Za-z_][A-Za-z0-9_]*");
+    llvm::StringRef rest = text;
+    llvm::SmallVector<llvm::StringRef> m;
+    while (ident.match(rest, &m)) {
+      idents.insert(m[0].str());
+      rest = rest.substr(m[0].end() - rest.begin());
+    }
+  }
+  for (size_t i = 0; i < lines.size() && i < lineAddrs.size(); ++i) {
+    if (!lineAddrs[i])
+      continue;
+    llvm::SmallVector<llvm::StringRef> m;
+    if (!assign.match(lines[i], &m))
+      continue;
+    std::string temp = m[2].str();
+    if (names.count(temp))
+      continue;
+    Insn in = dis.decode(image, lineAddrs[i]);
+    if (in.kind == Insn::Kind::Invalid || !in.length)
+      continue;
+    std::vector<std::string> vars = varsFrom(lineAddrs[i] + in.length);
+    if (vars.empty() || !llvm::all_equal(vars))
+      continue;
+    const std::string &v = vars[0];
+    if (!isCIdentifier(v) || isCReserved(v) || idents.count(v) || givenTo.count(v))
+      continue;
+    names[temp] = v;
+    givenTo.insert(v);
+  }
+  if (!names.empty())
+    text = applyVarNames(text, names);
+}
+
+/// Constant addresses of writable data in `f` (load and store addresses,
+/// call arguments) as named external globals, so the pseudo C reads
+/// `g_tm_api = x` and `copy(&buf_6430790, ...)` instead of raw addresses:
+/// the user's name for the address, else its symbol, else g_<address>.
+/// Read-only memory (strings, RELRO, import slots) keeps its own forms.
+unsigned nameDataGlobals(llvm::Function &f, const BinaryImage &image, const PrototypeDB &db,
+                         const std::function<std::string(uint64_t)> &nameOf) {
+  llvm::Module &m = *f.getParent();
+  // Typed globals (the user's, debug info's) keep their own naming with
+  // their declared type (the printer's AppliedGlobal, nameStructArgs).
+  std::set<uint64_t> typed;
+  for (const PrototypeDB::AppliedVar &v : db.appliedGlobals())
+    typed.insert(v.addr);
+  auto isData = [&](uint64_t a) {
+    if (a < 0x1000 || typed.count(a) || image.importAt(a) || !image.readOnlyBytes(a, 1).empty())
+      return false;
+    for (const BinaryImage::Segment &sg : image.segments())
+      if (a >= sg.addr && a < sg.addr + sg.bytes.size())
+        return sg.writable && !sg.executable;
+    return false;
+  };
+  // Typed by its first load or store (it prints as itself, `g = x`); an
+  // address only passed on is a byte.
+  auto globalFor = [&](uint64_t a, llvm::Type *t) {
+    std::string n = nameOf ? nameOf(a) : std::string();
+    if (n.empty())
+      n = image.symbolAt(a).value_or("");
+    for (char &c : n)
+      if (!(std::isalnum((unsigned char)c) || c == '_'))
+        c = '_';
+    if (n.empty() || std::isdigit((unsigned char)n[0]))
+      n = "g_" + llvm::utohexstr(a, true);
+    llvm::GlobalVariable *g = m.getGlobalVariable(n, true);
+    if (!g) {
+      g = new llvm::GlobalVariable(m, t, false,
+                                   llvm::GlobalValue::ExternalLinkage, nullptr, n);
+      g->setMetadata("kraftwerk.data_addr",
+                     llvm::MDNode::get(m.getContext(),
+                                       {llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                                           llvm::Type::getInt64Ty(m.getContext()), a))}));
+    }
+    return g;
+  };
+  unsigned named = 0;
+  for (llvm::Instruction &i : llvm::instructions(f)) {
+    llvm::Value *ptr = nullptr;
+    llvm::Type *t = nullptr;
+    if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&i))
+      ptr = ld->getPointerOperand(), t = ld->getType();
+    else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&i))
+      ptr = st->getPointerOperand(), t = st->getValueOperand()->getType();
+    if (ptr)
+      if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(ptr);
+          ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
+        if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
+          if (isData(k->getZExtValue())) {
+            i.replaceUsesOfWith(ptr, globalFor(k->getZExtValue(), t));
+            ++named;
+          }
+  }
+  for (llvm::Instruction &i : llvm::instructions(f))
+    if (auto *c = llvm::dyn_cast<llvm::CallInst>(&i))
+      for (llvm::Use &u : c->args()) {
+        llvm::Type *i8 = llvm::Type::getInt8Ty(m.getContext());
+        // A typed pointer argument: inttoptr(constant).
+        if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(u.get());
+            ce && ce->getOpcode() == llvm::Instruction::IntToPtr)
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
+            if (isData(k->getZExtValue())) {
+              u.set(globalFor(k->getZExtValue(), i8));
+              ++named;
+              continue;
+            }
+        auto *k = llvm::dyn_cast<llvm::ConstantInt>(u.get());
+        if (!k || k->getBitWidth() != (image.arch() == BinaryImage::Arch::X86_64 || image.arch() == BinaryImage::Arch::AArch64 ? 64u : 32u) || !isData(k->getZExtValue()))
+          continue;
+        u.set(llvm::ConstantExpr::getPtrToInt(globalFor(k->getZExtValue(), i8), k->getType()));
+        ++named;
+      }
+  return named;
+}
+
 /// `mainName` is the lifted function (at `entry`, its stack pointer on
 /// entry at `entrySp` in its frame): it also gets the stack variables and
 /// globals the user typed.
@@ -3170,12 +3357,62 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
           imp = *sym;
           ownFn = *t;
         }
-    if (!imp)
+    // A tail call through a function pointer (`return a->fn(x)`): the
+    // target loaded from an address that is not indexed (a jump table's
+    // is base + i * size).
+    bool viaPointer = false;
+    if (!imp && ld && !k) {
+      llvm::Value *a = ld->getPointerOperand();
+      while (auto *cast = llvm::dyn_cast<llvm::CastInst>(a))
+        a = cast->getOperand(0);
+      if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(a))
+        a = gep->hasAllConstantIndices() ? gep->getPointerOperand() : nullptr;
+      else if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(a);
+               add && add->getOpcode() == llvm::Instruction::Add)
+        a = llvm::isa<llvm::ConstantInt>(add->getOperand(1)) ? add->getOperand(0) : nullptr;
+      while (a && llvm::isa<llvm::CastInst>(a))
+        a = llvm::cast<llvm::CastInst>(a)->getOperand(0);
+      auto *bo = a ? llvm::dyn_cast<llvm::BinaryOperator>(a) : nullptr;
+      viaPointer = a && !llvm::isa<llvm::Constant>(a) &&
+                   !(bo && (bo->getOpcode() == llvm::Instruction::Mul ||
+                            bo->getOpcode() == llvm::Instruction::Shl ||
+                            bo->getOpcode() == llvm::Instruction::Add ||
+                            bo->getOpcode() == llvm::Instruction::Or));
+    }
+    if (!imp && !viaPointer)
       continue;
     llvm::Instruction *unreachable = c->getNextNode();
     llvm::Function *f = c->getFunction();
     llvm::CallInst *nc = nullptr;
-    if (ownFn) {
+    if (viaPointer) {
+      // Arguments as at an unknown call: a prefix without unset registers
+      // (undefined, or freeze(poison) an earlier call left).
+      auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
+      auto unset = [](llvm::Value *v) {
+        if (auto *fr = llvm::dyn_cast<llvm::FreezeInst>(v))
+          v = fr->getOperand(0);
+        return llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v);
+      };
+      std::vector<llvm::Value *> args;
+      std::vector<llvm::Type *> types;
+      auto prefix = [&](const std::vector<unsigned> &regs) {
+        size_t end = 0;
+        while (end < regs.size() && !unset(state(regs[end])))
+          ++end;
+        for (size_t j = 0; j < end; ++j) {
+          args.push_back(state(regs[j]));
+          types.push_back(args.back()->getType());
+        }
+      };
+      prefix(intArgs);
+      prefix(fpArgs);
+      llvm::IRBuilder<> cb(c);
+      llvm::Type *retTy = cb.getIntNTy(8 * archI.pointerBytes);
+      auto *fty = llvm::FunctionType::get(retTy, types, false);
+      nc = cb.CreateCall(fty, cb.CreateIntToPtr(c->getArgOperand(0), cb.getPtrTy()), args, "ret");
+      nc->setDebugLoc(c->getDebugLoc());
+      c->eraseFromParent();
+    } else if (ownFn) {
       if (auto own = conv != x86::Convention::None ? ownPrototype(image, *ownFn, conv) : std::nullopt)
         nc = typedImportCall(c, *own, conv, own->name.empty() ? *imp : own->name, nullptr, *imp);
     } else if (auto proto = PrototypeDB::forImage(image).function(*imp)) {
@@ -3578,18 +3815,71 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                          "stack_arg" + std::to_string(j + 1)));
       }
     } else {
+      // Unknown callee: the argument registers the caller sets. Not set:
+      // undefined, or what an earlier unknown call left (freeze(poison),
+      // which LLVM folds to 0 later), or, past the first argument, the
+      // base the target is loaded from (`call [rcx+0x18]` with rcx the
+      // table, `api->fn(...)`).
+      llvm::Value *targetBase = nullptr;
+      {
+        llvm::Value *t = target;
+        while (auto *ci2 = llvm::dyn_cast<llvm::CastInst>(t))
+          t = ci2->getOperand(0);
+        if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(t)) {
+          llvm::Value *p = ld->getPointerOperand();
+          while (auto *ci2 = llvm::dyn_cast<llvm::CastInst>(p))
+            p = ci2->getOperand(0);
+          if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(p))
+            p = gep->getPointerOperand();
+          else if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(p);
+                   add && add->getOpcode() == llvm::Instruction::Add &&
+                   llvm::isa<llvm::ConstantInt>(add->getOperand(1)))
+            p = add->getOperand(0);
+          while (auto *ci2 = llvm::dyn_cast<llvm::CastInst>(p))
+            p = ci2->getOperand(0);
+          targetBase = p;
+        }
+      }
+      // (Through phis and selects: every incoming value unset.)
+      std::function<bool(llvm::Value *, llvm::SmallPtrSetImpl<llvm::Value *> &)> unsetRec =
+          [&](llvm::Value *v, llvm::SmallPtrSetImpl<llvm::Value *> &seen) -> bool {
+        if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+          return true;
+        if (auto *fr = llvm::dyn_cast<llvm::FreezeInst>(v))
+          return llvm::isa<llvm::PoisonValue>(fr->getOperand(0)) ||
+                 llvm::isa<llvm::UndefValue>(fr->getOperand(0));
+        if (!seen.insert(v).second)
+          return true; // a cycle adds nothing
+        if (seen.size() > 64)
+          return false;
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v))
+          return llvm::all_of(phi->incoming_values(),
+                              [&](llvm::Value *in) { return unsetRec(in, seen); });
+        if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(v))
+          return unsetRec(sel->getTrueValue(), seen) && unsetRec(sel->getFalseValue(), seen);
+        return false;
+      };
+      auto unset = [&](llvm::Value *v) {
+        llvm::SmallPtrSet<llvm::Value *, 8> seen;
+        return unsetRec(v, seen);
+      };
       std::vector<llvm::Value *> liveFp;
       for (unsigned r : fpArgs) {
         llvm::Value *v = state(r);
-        if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+        if (unset(v))
           continue;
         liveFp.push_back(v);
       }
       size_t intEnd = intArgs.size();
       if (liveFp.empty()) {
+        // No argument after one that is unset (C passes no gaps).
+        for (size_t j = 0; j < intEnd; ++j)
+          if (unset(state(intArgs[j])))
+            intEnd = j;
         while (intEnd > 0) {
           llvm::Value *v = state(intArgs[intEnd - 1]);
-          if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+          if (unset(v) || (targetBase && v == targetBase) ||
+              (intEnd == 1 && v == target))
             --intEnd;
           else
             break;
@@ -4514,6 +4804,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
         if (csig->variadic)
           cf->addFnAttr("kraftwerk.variadic");
       }
+      if (llvm::Function *cf = optMod->getFunction(name))
+        nameDataGlobals(*cf, image, PrototypeDB::forImage(image), req.nameOf);
     }
     // Pseudo C of the C view (printer from remill-ir2c), before printLLVM
     // strips the debug lines that give its lines their addresses.
@@ -4557,6 +4849,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
               pc.text.replace(pos, from.size(), to);
           }
         }
+        if (req.registerVarsFrom)
+          nameRegisterVars(pc.text, pc.lineAddrs, image, req.registerVarsFrom);
         // The project's own types the code uses, defined after the
         // #includes (the platform's come from those).
         if (const TypeLibrary *lib = PrototypeDB::forImage(image).library();

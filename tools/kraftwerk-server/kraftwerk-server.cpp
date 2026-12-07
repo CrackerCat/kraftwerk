@@ -1853,6 +1853,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     lr.cancel = &job->cancel;
     lr.callees = [s, conv](uint64_t t) { return s->summary(conv, t); };
     lr.nameOf = [s](uint64_t t) { return s->nameAt(t); };
+    lr.registerVarsFrom = [s](uint64_t t) { return s->registerVarNamesAt(t); };
     LiftResult r = runLift(*img, lr);
     std::string code, sigLine;
     // Variables are named in the pseudo C: the model sees that (its
@@ -1868,7 +1869,8 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
       size_t inc = t.rfind("#include");
       code = (inc == llvm::StringRef::npos ? t : t.drop_front(t.find('\n', inc) + 1)).ltrim().str();
       // the names the user gave already (shown as such; not renamed again)
-      code = applyVarNames(code, s->varNames(a));
+      code = applyVarNames(code, resolveVarNames(s->varNames(a),
+                                                 stableVarKeys(r.pseudoC.text, r.pseudoC.lineAddrs)));
       for (auto &dg : r.diagnostics)
         if (llvm::StringRef(dg.message).starts_with("C signature"))
           sigLine = dg.message;
@@ -1977,7 +1979,8 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     unsigned varsNamed = 0;
     if (namingVars)
       if (const json::Object *vo = obj->getObject("variables")) {
-        std::map<std::string, std::string> cur = s->varNames(a);
+        auto keys = stableVarKeys(r.pseudoC.text, r.pseudoC.lineAddrs);
+        std::map<std::string, std::string> cur = resolveVarNames(s->varNames(a), keys);
         std::map<std::string, std::string> inverse;
         for (const auto &[k, v] : cur)
           inverse[v] = k;
@@ -1989,7 +1992,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
         std::string done, errors;
         for (const auto &[pk, pn] : planVarRenames(r.pseudoC.text, cur, request, done, errors))
           if (!cur.count(pk)) {
-            s->setVarName(a, pk, pn);
+            s->setVarName(a, storedVarKey(pk, keys), pn);
             ++varsNamed;
           }
       }
@@ -4101,6 +4104,7 @@ void addRoutes(httplib::Server &svr) {
       }
       return s->nameAt(t);
     };
+    lr.registerVarsFrom = [s](uint64_t t) { return s->registerVarNamesAt(t); };
     bool calleeArityOpt = body->getBoolean("calleeArity").value_or(true);
     unsigned calleeDepthOpt =
         unsigned(body->getInteger("calleeDepth").value_or(2));
@@ -4226,7 +4230,12 @@ void addRoutes(httplib::Server &svr) {
       auto t = pc->getString("text");
       if (!t)
         return;
-      std::string text = applyVarNames(*t, s->varNames(job->addr));
+      std::vector<uint64_t> addrs;
+      if (const json::Array *as = pc->getArray("addrs"))
+        for (const json::Value &v : *as)
+          addrs.push_back(parseAddr(v.getAsString().value_or("")).value_or(0));
+      std::string text =
+          applyVarNames(*t, resolveVarNames(s->varNames(job->addr), stableVarKeys(*t, addrs)));
       json::Array vars;
       for (const std::string &v : pseudoVariables(text))
         vars.push_back(v);

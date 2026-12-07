@@ -72,7 +72,7 @@
 # RUN: kraftwerk-server %t.pic --tool=lift --tool-args='{"addr":"local_sum","view":"c"}' | FileCheck %s --check-prefix=LSUM
 # LSUM: return arg1 * 120;
 # RUN: kraftwerk-server %t.pic --tool=lift --tool-args='{"addr":"bump","view":"c"}' | FileCheck %s --check-prefix=BUMP
-# BUMP: *(uint32_t *)0x{{[0-9a-f]+}} = *(uint32_t *)0x{{[0-9a-f]+}} + arg1;
+# BUMP: counter = counter + arg1;
 
 # Win32 imports: stdcall APIs pop their arguments (from the Windows
 # prototypes, also when the target is a register loaded once from the
