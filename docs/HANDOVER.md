@@ -4,7 +4,7 @@ Start here in a new session, then read `docs/design.md`.
 
 ## Status in one paragraph
 
-Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md), and in session 11 Mach-O, a security review, CVE matching against a binary (guards proven with Z3, struct layouts from DWARF, source or the code itself) and names for parameters and variables in the pseudo C. 148 lit tests at 2026-12-07 (147 pass and 1 unsupported in `build`) (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
+Kraftwerk (formerly Heber) is an MLIR-based x86-64 lifter for obfuscated code. Milestone 1 is done: compiled x86-64 functions (487 mnemonics with their own semantics, incl. SSE up to 4.2, AVX/AVX2, FMA, F16C, BMI1/2 and scalar/packed FP, plus 194 VEX mnemonics lifted through their legacy SSE semantics) lift to the `mach` dialect, export to LLVM IR and match Unicorn or, for VEX code, the host CPU on random state; 99.99% of the functions in the locally built LLVM tools and 99.95% in unprotected Windows binaries lift without gaps, and all four protected samples lift without gaps. Cleanup passes make the output readable: stack promotion, calling-convention pruning (`--abi=sysv|win64`), read-only image constants and lane vectorization (`clz32` matches Saturn exactly after LLVM -O2; `guarded` is 228 instructions against Saturn's 282). Milestone 2 is well under way: `--resolve` iterates lift and simplify to resolve jump tables (bounded, unbounded, two-level), constant computed jumps, merges of constant targets and constant conditional branches, always exactly (unresolved edges stay `mach.jump_indirect`). Milestone 3 has started: SiMBA (the user's own project) is linked as a library; `--mba` simplifies linear MBAs exactly and nonlinear ones at 64 bits through a 16-bit candidate plus an exact proof. For PE files, `--emulate-loader` runs the loader stub in Unicorn with a minimal Windows environment and lifts from the state it hands over; the difftest runs Windows functions in that environment, with callees bridged to Unicorn. Since then: front ends for AArch64, i386, ARMv7 and Android DEX (sessions 7-9), Kraftwerk Studio, a first cut of VM devirtualization as a `vm` dialect (session 10, docs/vm-dialect.md), and in session 11 Mach-O, a security review, CVE matching against a binary (guards proven with Z3, struct layouts from DWARF, source or the code itself) and names for parameters and variables in the pseudo C. 150 lit tests at 2026-12-07 (149 pass and 1 unsupported in `build`) (SiMBA tests need `-DKRAFTWERK_SIMBA_DIR`, one needs a host with AVX2 and FMA, the DEX tests need the Android SDK tools).
 
 ## Todo
 
@@ -597,7 +597,42 @@ unpacking, Studio view.
 - A store the next memory operation overwrites in full (`push rax` as an
   8-byte allocation, then `mov qword [rsp], 0`) no longer counts as
   reading the register on entry ("incomplete: reads rax on entry").
-  A `push rax` slot only written by a callee still counts.
+- Later the same day (a Linux game binary: `push rax` to align, `pop rcx`
+  into a dead register; callers passed every register, ymmh0-7 and rax):
+  stores into the own frame (below the return address) are inputs only
+  if a live read sees them: a load the walk reaches, a call's stack
+  arguments (by its summary; an unknown callee reads everything above
+  its rsp), or an unknown load while the frame address escapes
+  (`frameEscapes`). The entry value of a scratch register (rax, r10,
+  r11) in a frame slot counts for loads only, never as a call's stack
+  argument. `offsetFrom` follows `arith.subi` (it missed `rsp - 8`).
+  Test `summary-pushrax.test`. Also: `dlopen_mode` lists only the mode
+  bits (it mixed in dlinfo's RTLD_DI_*: `RTLD_DI_LMID | RTLD_GLOBAL` for
+  0x101), and an empty "string" in writable memory prints as its address
+  (a `.bss` buffer was `""`).
+- Variadic functions (SysV x86-64): `computeCSignature` recognises the
+  `va_start` register save area: frame stores of the incoming GPRs after
+  the named ones at base + 8*i and of xmm k..7 at base + 48 + 16*k, behind
+  a compare of the incoming al. Those saves are no reads; the signature is
+  the named parameters plus `...` (`CSignature::variadic`, `vaRegs`;
+  `CallSummary::variadic`, stored as bit 2 of the summaries table's
+  `complete`; lift format 8). The C wrapper passes the saved registers as
+  external invariant globals `va_rcx`, `va_xmm0`, ... (not poison: LLVM
+  would drop the saves), and the printer prints invariant loads in place.
+  A call to a variadic callee passes the named arguments, the extra GPRs
+  up to the last one the caller sets (a register as it came in counts as
+  not set: a same-register pass-through is lost), and as many vector
+  registers as al says (`mov al, N`: a constant or `mach.insert` at 0; on
+  the LLVM side `or (and rax, ~0xff), N`); the LLVM call is variadic
+  after the named arguments. A tail jump into a variadic function folds
+  the al test: then the saves of registers as they came in are no reads,
+  but xmm0 (al >= 1; the real count is unknown). Also new: a frame store
+  less than 256 bytes above a frame address that is stored or passed to
+  a call (a va_list's reg_save_area, a local buffer) counts as read. Not
+  recognised: -mno-sse code (no vector saves), Win64 (homes its
+  registers, unchanged), Apple arm64. Test `summary-variadic.test`
+  (`Inputs/variadic.c`). Studio: Esc / Alt+Left / Alt+Right into another
+  function now show its lift, as Go to does.
 - The printer types other integer widths (i33/i65 trip counts: was a
   `()` cast) and 256/512-bit vectors as C23 `unsigned _BitInt(N)`
   (was `UNSUPPORTED` for `bitcast <32 x i8> to <2 x i128>` and its

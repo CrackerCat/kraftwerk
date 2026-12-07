@@ -2955,7 +2955,10 @@ void Printer::DecideFolding() {
           continue;
         }
       }
-      if (!user || user->getParent() != &bb || llvm::isa<llvm::PHINode>(user)) {
+      // Kraftwerk: a load of memory that never changes (invariant: the
+      // wrapper's va_ values) prints as itself wherever it is used.
+      const bool invariant = llvm::isa<llvm::LoadInst>(i) && i.hasMetadata(llvm::LLVMContext::MD_invariant_load);
+      if (!user || (user->getParent() != &bb && !invariant) || llvm::isa<llvm::PHINode>(user)) {
         continue;
       }
       // a load from remill's PC is folded wherever it is (it reads the entry
@@ -3020,7 +3023,8 @@ void Printer::DecideFolding() {
     changed = false;
     for (auto &bb : F) {
       for (auto &i : bb) {
-        if (!folded.count(&i) || !llvm::isa<llvm::LoadInst>(i)) {
+        if (!folded.count(&i) || !llvm::isa<llvm::LoadInst>(i) ||
+            i.hasMetadata(llvm::LLVMContext::MD_invariant_load)) {
           continue;
         }
         // where it is printed: the first unfolded user up the chain
@@ -4101,6 +4105,8 @@ std::string Printer::Print() {
                                                    : CType(a.getType());
       out << (k++ ? ", " : "") << t << (t.back() == '*' ? "" : " ") << names[&a];
     }
+    if (F.hasFnAttribute("kraftwerk.variadic"))  // Kraftwerk: SysV va_start save area
+      out << (k ? ", ..." : "...");
     out << ") {\n";
   }
   for (const std::string &d : alloca_decls)  // Kraftwerk: the own stack

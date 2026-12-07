@@ -372,8 +372,16 @@ export function followAddress(a: bigint) {
  *  function). Used by the function list. */
 export async function openFunction(addr: bigint) {
   await navigate(addr);
-  if (state.cursor !== addr) return; // the user moved on meanwhile
+  showLiftAt(addr, true);
+}
+
+/** After a move to `addr`: the lift of its function (cached, running or
+ *  new), unless the user moved on meanwhile; `any`: also where no function
+ *  is known (lift at addr). */
+function showLiftAt(addr: bigint, any = false) {
+  if (state.cursor !== addr) return;
   const f = state.func;
+  if (!f && !any) return; // data: only the cursor moves
   const target = f ? big(f.addr) : addr;
   if (state.lift && state.lift.addr === target && (state.lift.running || state.lift.result)) return;
   liftCurrent();
@@ -383,8 +391,7 @@ export async function openFunction(addr: bigint) {
  *  function's lift like the function list does (data only moves). */
 export async function goTo(addr: bigint) {
   await navigate(addr);
-  if (state.cursor !== addr || !state.func) return;
-  await openFunction(addr);
+  showLiftAt(addr);
 }
 
 export function setCursorLen(n: number) { if (n !== state.cursorLen) setState({ cursorLen: n }); }
@@ -394,7 +401,8 @@ export function goBack() {
   if (!s.history.length || s.cursor === null) return;
   const prev = s.history[s.history.length - 1];
   setState({ history: s.history.slice(0, -1), future: [s.cursor, ...s.future] });
-  navigate(prev, false);
+  // Back (Esc) to another function shows its lift too.
+  void navigate(prev, false).then(() => showLiftAt(prev));
 }
 
 export function goForward() {
@@ -402,7 +410,7 @@ export function goForward() {
   if (!s.future.length || s.cursor === null) return;
   const next = s.future[0];
   setState({ future: s.future.slice(1), history: [...s.history, s.cursor] });
-  navigate(next, false);
+  void navigate(next, false).then(() => showLiftAt(next));
 }
 
 export function nameOf(addr: bigint): string | undefined {

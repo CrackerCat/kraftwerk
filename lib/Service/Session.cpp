@@ -611,7 +611,7 @@ void Session::openDatabase() {
   // executable: a rebuild must not throw away every stored lift; F5 lifts
   // again). Bump kLiftFormat when lifter output changes in a way stored
   // results must not survive.
-  constexpr int kLiftFormat = 7; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors
+  constexpr int kLiftFormat = 8; // 2: platform type libraries; 3: PLT aliases, mangling sizes; 4: record objects at variable indexes; 5: user types, declared stack objects; 6: debug info (names, types, prototypes); 7: debug variables, PLT callee summaries, overwritten stores, wide vectors
   std::string stamp = stampOf(filePath) + "|" + kraftwerk::kVersion + "|lift-format " + std::to_string(kLiftFormat);
   std::string old;
   {
@@ -678,7 +678,9 @@ void Session::openDatabase() {
     c.returnsRax = ret == 1 || ret == 2;
     c.returnsPair = ret == 2;
     c.returnsFP = ret == 32 || ret == 64 ? unsigned(ret) : 0;
-    c.complete = sqlite3_column_int(st, 7);
+    int flags = sqlite3_column_int(st, 7); // 1 complete, 2 variadic
+    c.complete = flags & 1;
+    c.variadic = flags & 2;
     c.source = text(st, 8);
     sums[{sqlite3_column_int(st, 0), sqlite3_column_int(st, 1)}]
         [uint64_t(sqlite3_column_int64(st, 2))] = c;
@@ -773,7 +775,7 @@ void Session::setSummaries(
     sqlite3_bind_int(st, 6, int(c.stackArgs));
     sqlite3_bind_int(st, 7, c.returnsRax ? (c.returnsPair ? 2 : 1)
                                          : int(c.returnsFP));
-    sqlite3_bind_int(st, 8, c.complete);
+    sqlite3_bind_int(st, 8, (c.complete ? 1 : 0) | (c.variadic ? 2 : 0));
     sqlite3_bind_text(st, 9, c.source.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(st);
     sqlite3_reset(st);

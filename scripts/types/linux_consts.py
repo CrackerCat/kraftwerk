@@ -31,7 +31,10 @@ SETS = {
                                   "SIGEV_NONE", "SIGEV_THREAD", "SIGEV_THREAD_ID", "SIGSTKFLT"],
                       "params": ["signal.sig", "kill.sig", "raise.sig", "sigaction.sig",
                                  "pthread_kill.signo", "sigaddset.signo", "sigdelset.signo"]},
-    "dlopen_mode": {"flags": True, "prefix": ["RTLD_"], "exclude": ["RTLD_NEXT", "RTLD_DEFAULT"],
+    "dlopen_mode": {"flags": True,
+                    # the mode bits only (RTLD_DI_* are dlinfo requests, RTLD_DL_* dladdr1 flags)
+                    "prefix": ["RTLD_LAZY", "RTLD_NOW", "RTLD_NOLOAD", "RTLD_DEEPBIND", "RTLD_GLOBAL",
+                               "RTLD_LOCAL", "RTLD_NODELETE"], "exclude": ["RTLD_NEXT", "RTLD_DEFAULT"],
                     "params": ["dlopen.mode"]},
     "fcntl_cmd": {"flags": False, "prefix": ["F_"],
                   "exclude": ["F_OK", "F_LOCK", "F_ULOCK", "F_TLOCK", "F_TEST"],

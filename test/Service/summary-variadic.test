@@ -1,0 +1,27 @@
+# Variadic functions (SysV): the va_start register save area (the GPRs after
+# the named ones, xmm0-7 behind `test al, al`) is no read. The signature is
+# the named parameters and `...`; the saved registers are the caller's
+# va_ values. A call passes the named arguments, the extra GPRs the caller
+# sets and al vector registers. A tail jump into a variadic function after
+# `mov al, 1` takes xmm0. Before, every caller took and passed all argument
+# registers, rax, ymmh0-7.
+# RUN: clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/variadic.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=function_signature --tool-args='{"addr":"snprintf_chk"}' | FileCheck %s --check-prefix=SIG1
+# SIG1: snprintf_chk: i64 (rdi, rsi, rdx, ...){{$}}
+# RUN: kraftwerk-server %t.so --tool=function_signature --tool-args='{"addr":"log_value"}' | FileCheck %s --check-prefix=SIG2
+# SIG2: log_value: i64 (rdi, ...){{$}}
+# RUN: kraftwerk-server %t.so --tool=function_signature --tool-args='{"addr":"report"}' | FileCheck %s --check-prefix=SIG3
+# SIG3: report: i64 (rdi, xmm0){{$}}
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"snprintf_chk","view":"c"}' | FileCheck %s --check-prefix=BODY
+# BODY: uint64_t snprintf_chk(uint64_t rdi, uint64_t rsi, uint64_t rdx, ...) {
+# BODY: = va_rcx;
+# BODY: if ((va_rax & 0xff) != 0) {
+# BODY-NEXT: = va_xmm0;
+# BODY: vsnprintf(rdi, rsi, rdx,
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"open_lib","view":"c"}' | FileCheck %s --check-prefix=CALL
+# CALL: uint64_t open_lib(uint64_t rdi, uint64_t rsi) {
+# CALL-NEXT: snprintf_chk(0x{{[0-9a-f]+}}, 0xff, 0x{{[0-9a-f]+}}, rdi == 0 ? 0x{{[0-9a-f]+}} : rdi, rsi & 0xffffffff);
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"report_twice","view":"c"}' | FileCheck %s --check-prefix=FP
+# FP: uint64_t report_twice(uint64_t rdi, unsigned __int128 xmm0) {
+# FP-NEXT: log_value(0x{{[0-9a-f]+}}, rdi, xmm0);
+# FP-NEXT: log_value(0x{{[0-9a-f]+}}, rdi);

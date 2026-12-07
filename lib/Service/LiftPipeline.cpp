@@ -59,6 +59,7 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FormattedStream.h"
@@ -452,6 +453,19 @@ void addressesToLines(ModuleOp module, uint64_t base) {
 
 //===--- C signature -----------------------------------------------------===//
 
+/// The constant low byte of a value (`mov al, N`: a constant, or a byte
+/// inserted at 0).
+std::optional<unsigned> lowByteConstant(mlir::Value v) {
+  using namespace mlir;
+  APInt c;
+  if (matchPattern(v, m_ConstantInt(&c)))
+    return unsigned(c.getZExtValue() & 0xff);
+  if (auto ins = v.getDefiningOp<mach::InsertOp>())
+    if (ins.getOffset() == 0 && matchPattern(ins.getValue(), m_ConstantInt(&c)))
+      return unsigned(c.getZExtValue() & 0xff);
+  return std::nullopt;
+}
+
 struct CSignature {
   std::vector<unsigned> params; // state indices, in parameter order
   /// Parallel to params: the register holding the high word of a 64-bit
@@ -470,6 +484,11 @@ struct CSignature {
   const common::ArchInfo *arch = nullptr;
   /// For callers (CallSummary).
   unsigned intCount = 0, fpCount = 0, stackArgs = 0;
+  /// SysV variadic (a va_start register save area): intCount/fpCount are
+  /// the named arguments; vaRegs the registers saved for va_arg (and rax,
+  /// the vector count), which the C wrapper passes as opaque values.
+  bool variadic = false;
+  std::vector<unsigned> vaRegs;
   /// i386: the stack arguments are C parameters (after params), stored by
   /// the wrapper into a stack of its own (ownStack) at their slots.
   unsigned stackParams = 0;
@@ -564,6 +583,15 @@ std::optional<int64_t> offsetFrom(Value addr, Value v0, unsigned depth = 0) {
     if (auto sl = e.getIn().getDefiningOp<mach::SliceOp>();
         sl && sl.getOffset() == 0 && sl.getType().isInteger(32))
       return offsetFrom(sl.getInput(), v0, depth + 1);
+  }
+  if (auto sub = addr.getDefiningOp<arith::SubIOp>()) {
+    APInt c;
+    if (!matchPattern(sub.getRhs(), m_ConstantInt(&c)))
+      return std::nullopt;
+    auto b = offsetFrom(sub.getLhs(), v0, depth + 1);
+    if (!b)
+      return std::nullopt;
+    return *b - c.getSExtValue();
   }
   auto add = addr.getDefiningOp<arith::AddIOp>();
   if (!add)
@@ -1268,6 +1296,229 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     if (v && seen.insert(v).second)
       work.push_back(v);
   };
+  // Stores into the function's own frame (below the return address) are
+  // inputs only if something live reads them: a load the walk reaches,
+  // the stack arguments of a call, or an unknown read while the frame's
+  // address has escaped. `push rax` to align the stack and `pop rcx` into
+  // a dead register at the end reads no rax. Deferred until the walk
+  // knows its reads; repeated until nothing changes.
+  // A frame slot holding the entry value of a scratch register (not an
+  // argument, not callee-saved: rax, r10, r11) is no stack argument of a
+  // call under either convention; only loads count for it.
+  struct FrameRead {
+    int64_t lo, hi; // [lo, hi) from entry rsp
+    bool call;
+  };
+  std::vector<FrameRead> frameReads;
+  bool unknownLoad = false, unknownCall = false;
+  struct FrameStore {
+    mach::StoreOp st;
+    int64_t lo, hi;
+    bool scratch;
+    bool used = false;
+  };
+  // A SysV variadic function's va_start register save area: the incoming
+  // argument GPRs after the named ones at base + 8*i, and (behind `test
+  // al, al`) xmm k..7 at base + 48 + 16*k. Those saves are no reads: what
+  // reads them is va_arg, for the caller's extra arguments.
+  llvm::DenseSet<Operation *> vaSaves;
+  unsigned vaNamedInt = 0, vaNamedFp = 0;
+  bool vaFpSaved = false;
+  if (conv == x86::Convention::SysV) {
+    std::map<unsigned, std::pair<int64_t, Operation *>> savedInt, savedFp; // index -> (offset, store)
+    fn.walk([&](mach::StoreOp st) {
+      auto a = dyn_cast<BlockArgument>(st.getValue());
+      if (!a || a.getOwner() != &entry)
+        return;
+      auto off = offsetFrom(st.getAddr(), entryRsp);
+      if (!off || *off >= 0)
+        return;
+      for (unsigned j = 0; j < intArgs.size(); ++j)
+        if (intArgs[j] == a.getArgNumber())
+          savedInt.try_emplace(j, *off, st.getOperation());
+      for (unsigned k = 0; k < fpArgs.size(); ++k)
+        if (fpArgs[k] == a.getArgNumber())
+          savedFp.try_emplace(k, *off, st.getOperation());
+    });
+    // A run of indices first..last-of-list at the given stride; its first.
+    auto run = [](const std::map<unsigned, std::pair<int64_t, Operation *>> &m, unsigned count,
+                  int64_t stride) -> std::optional<unsigned> {
+      if (m.empty() || m.rbegin()->first != count - 1)
+        return std::nullopt;
+      unsigned first = m.begin()->first;
+      if (m.size() != count - first)
+        return std::nullopt;
+      for (auto &[i, v] : m)
+        if (v.first != m.begin()->second.first + stride * int64_t(i - first))
+          return std::nullopt;
+      return first;
+    };
+    auto fpFirst = run(savedFp, unsigned(fpArgs.size()), 16);
+    auto intFirst = run(savedInt, unsigned(intArgs.size()), 8);
+    // The vector saves are behind a test of the incoming al (the vector
+    // count): `test al, al; je`. Without it (a tail jump into a variadic
+    // function after setting al) the save area is not the function's own;
+    // -mno-sse code without vector saves is not recognised.
+    auto testsAl = [&] {
+      bool found = false;
+      fn.walk([&](arith::CmpIOp cmp) {
+        for (Value v : {cmp.getLhs(), cmp.getRhs()})
+          for (int d = 0; d < 4 && v && !found; ++d) {
+            if (v == entry.getArgument(kRet))
+              found = true;
+            else if (auto tr = v.getDefiningOp<arith::TruncIOp>())
+              v = tr.getIn();
+            else if (auto an = v.getDefiningOp<arith::AndIOp>())
+              v = an.getLhs();
+            else if (Operation *op = v.getDefiningOp(); op && op->getNumOperands() == 1)
+              v = op->getOperand(0); // slices, extensions
+            else
+              break;
+          }
+      });
+      return found;
+    };
+    bool layout = false;
+    if (fpFirst) {
+      int64_t base = savedFp.begin()->second.first - 48 - 16 * int64_t(*fpFirst);
+      layout = savedInt.empty() ||
+               (intFirst && savedInt.begin()->second.first == base + 8 * int64_t(*intFirst));
+    }
+    bool ok = layout && testsAl();
+    if (layout && !ok) {
+      // A tail jump into a variadic function, the al test folded (al was a
+      // nonzero constant): the registers it saves as they came in are not
+      // read, but for xmm0 (al >= 1; the real count is unknown).
+      for (auto &[i, v] : savedInt)
+        vaSaves.insert(v.second);
+      for (auto &[k, v] : savedFp)
+        if (fpArgs[k] != fpArgs[0])
+          vaSaves.insert(v.second);
+    }
+    if (ok) {
+      vaNamedInt = intFirst ? *intFirst : unsigned(intArgs.size());
+      vaNamedFp = fpFirst ? *fpFirst : 0;
+      vaFpSaved = bool(fpFirst);
+      for (auto &[i, v] : savedInt) {
+        vaSaves.insert(v.second);
+        sig.vaRegs.push_back(intArgs[i]);
+      }
+      for (auto &[i, v] : savedFp) {
+        vaSaves.insert(v.second);
+        sig.vaRegs.push_back(fpArgs[i]);
+      }
+      if (fpFirst)
+        sig.vaRegs.push_back(kRet);
+      sig.variadic = true;
+    }
+  }
+  auto scratchEntry = [&](Value v) {
+    auto a = dyn_cast<BlockArgument>(v);
+    if (!a || a.getOwner() != &entry)
+      return false;
+    unsigned n = a.getArgNumber();
+    // rax counts as an argument (al: the vector count of a variadic call),
+    // but the incoming rax pushed to align the stack is no stack argument.
+    return n < kNumStateValues && n != kSp && n != kMemIdx &&
+           (n == kRet || !ci.arguments.test(n)) && !ci.calleeSaved.test(n);
+  };
+  std::vector<FrameStore> frameStores;
+  auto byteSize = [](Type t) -> int64_t {
+    if (t.isIntOrFloat())
+      return std::max<int64_t>(1, t.getIntOrFloatBitWidth() / 8);
+    if (auto v = dyn_cast<VectorType>(t))
+      if (v.getElementType().isIntOrFloat())
+        return v.getNumElements() *
+               std::max<int64_t>(1, v.getElementType().getIntOrFloatBitWidth() / 8);
+    return 64;
+  };
+  // Whether a value derived from the entry rsp reaches something other
+  // than an address, rsp itself, or a register the convention gives no
+  // meaning at a call.
+  std::optional<bool> escapes;
+  auto frameEscapes = [&]() {
+    if (escapes)
+      return *escapes;
+    bool esc = false;
+    llvm::SmallVector<Value> derived{entryRsp};
+    llvm::DenseSet<Value> seenD{entryRsp};
+    auto add = [&](Value v) {
+      if (seenD.insert(v).second)
+        derived.push_back(v);
+    };
+    auto stateArg = [&](unsigned n, unsigned base, unsigned size) {
+      return n >= base && n < base + size && ci.arguments.test(n - base) && n - base != kSp;
+    };
+    while (!derived.empty() && !esc) {
+      if (seenD.size() > 20000) {
+        esc = true;
+        break;
+      }
+      Value v = derived.pop_back_val();
+      for (OpOperand &u : v.getUses()) {
+        Operation *op = u.getOwner();
+        unsigned n = u.getOperandNumber();
+        if (auto st = dyn_cast<mach::StoreOp>(op)) {
+          esc = u.get() == st.getValue() && n == st.getValueMutable().getOperandNumber();
+        } else if (isa<mach::LoadOp>(op) || isa<func::ReturnOp>(op)) {
+        } else if (auto call = dyn_cast<mach::CallOp>(op)) {
+          esc = n == call.getTargetMutable().getOperandNumber() ||
+                stateArg(n, call.getArgs().getBeginOperandIndex(), call.getArgs().size());
+        } else if (auto j = dyn_cast<mach::JumpIndirectOp>(op)) {
+          esc = n == j.getTargetMutable().getOperandNumber() ||
+                stateArg(n, j.getState().getBeginOperandIndex(), j.getState().size());
+        } else if (auto br = dyn_cast<BranchOpInterface>(op)) {
+          for (unsigned i = 0; i < op->getNumSuccessors(); ++i) {
+            OperandRange r = br.getSuccessorOperands(i).getForwardedOperands();
+            if (!r.empty() && n >= r.getBeginOperandIndex() &&
+                n < r.getBeginOperandIndex() + r.size())
+              add(op->getSuccessor(i)->getArgument(n - r.getBeginOperandIndex()));
+          }
+        } else if (!isMemoryEffectFree(op)) {
+          esc = true;
+        } else {
+          for (Value r : op->getResults())
+            add(r);
+        }
+        if (esc)
+          break;
+      }
+    }
+    escapes = esc;
+    return esc;
+  };
+  // Frame addresses handed out: stored to memory or passed to a call (a
+  // va_list's reg_save_area, a local buffer). Whoever gets one reads from
+  // there upwards.
+  std::optional<std::vector<int64_t>> handedOut;
+  auto handedOutNear = [&](int64_t lo) {
+    if (!handedOut) {
+      handedOut.emplace();
+      auto note = [&](Value v) {
+        if (auto o = offsetFrom(v, entryRsp))
+          handedOut->push_back(*o);
+      };
+      fn.walk([&](Operation *op) {
+        if (auto st = dyn_cast<mach::StoreOp>(op))
+          note(st.getValue());
+        else if (auto call = dyn_cast<mach::CallOp>(op))
+          for (unsigned j = 0; j < call.getArgs().size(); ++j)
+            if (j != kSp && ci.arguments.test(j))
+              note(call.getArgs()[j]);
+      });
+    }
+    for (int64_t e : *handedOut)
+      if (e <= lo && lo - e < 256)
+        return true;
+    return false;
+  };
+  auto readFrom = [&](Value rsp, int64_t bytes, bool call) {
+    auto c = offsetFrom(rsp, entryRsp);
+    if (!c)
+      (call ? unknownCall : unknownLoad) = true;
+    else
+      frameReads.push_back({*c, bytes < 0 ? INT64_MAX : *c + bytes, call});
+  };
   // What a call reads: with a summary its arguments, else every argument
   // register (callee-saved registers only pass through; PruneState
   // forwards them). Always rsp, the segment bases and memory.
@@ -1315,12 +1566,38 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   };
   auto pushCallInputs = [&](Value target, ValueRange state,
                             const std::optional<CallSummary> &s) {
+    // Its stack arguments (and Win64 home space) from the call's rsp;
+    // without a summary anything above it.
+    readFrom(state[kSp], s ? int64_t(ci.homeSpace) + 8 * int64_t(s->stackArgs) : -1, true);
     push(target);
     if (s) {
       for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
         push(state[intArgs[j]]);
       for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
         push(state[fpArgs[j]]);
+      // A variadic callee: the extra arguments this caller sets (not the
+      // registers it leaves as they came in), as many vector registers as
+      // al says.
+      if (s->variadic) {
+        auto passed = [&](unsigned reg) {
+          Value v = state[reg];
+          if (isa_and_nonnull<mach::UndefOp>(v.getDefiningOp()))
+            return false;
+          auto a = dyn_cast<BlockArgument>(v);
+          return !(a && a.getOwner() == &entry && a.getArgNumber() == reg);
+        };
+        for (unsigned j = s->intArgs; j < intArgs.size(); ++j)
+          if (passed(intArgs[j]))
+            push(state[intArgs[j]]);
+        // The first al vector registers are passed, as they came in or not.
+        unsigned nFp = fpArgs.size();
+        if (auto al = lowByteConstant(state[kRet]))
+          nFp = std::min<unsigned>(*al, fpArgs.size());
+        for (unsigned j = s->fpArgs; j < fpArgs.size(); ++j)
+          if (j < nFp && (passed(fpArgs[j]) || nFp != fpArgs.size()))
+            push(state[fpArgs[j]]);
+        push(state[kRet]);
+      }
     } else {
       for (unsigned i = 0; i < kNumStateValues; ++i)
         if (ci.arguments.test(i))
@@ -1417,6 +1694,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         push(v);
   });
   while (!work.empty()) {
+   while (!work.empty()) {
     Value v = work.pop_back_val();
     if (auto arg = dyn_cast<BlockArgument>(v)) {
       Block *b = arg.getOwner();
@@ -1497,6 +1775,17 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
           continue;
         }
       }
+      if (auto st = dyn_cast<mach::StoreOp>(d)) {
+        if (auto off = offsetFrom(st.getAddr(), entryRsp); off && *off < 0) {
+          frameStores.push_back({st, *off, *off + byteSize(st.getValue().getType()),
+                                 scratchEntry(st.getValue())});
+          push(st.getMem());
+          push(st.getAddr());
+          continue;
+        }
+      }
+      if (auto ld = dyn_cast<mach::LoadOp>(d))
+        readFrom(ld.getAddr(), byteSize(ld.getType()), false);
       if (auto call = dyn_cast<mach::CallOp>(d);
           call && call.getArgs().size() == kNumStateValues) {
         pushCallInputs(call.getTarget(), call.getArgs(), summaryOfCall(call));
@@ -1524,10 +1813,36 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       for (Value o : d->getOperands())
         push(o);
     }
+   }
+    // The deferred frame stores that a live read sees.
+    for (FrameStore &f : frameStores) {
+      if (f.used || vaSaves.count(f.st.getOperation()))
+        continue;
+      bool seenBy = (unknownLoad || (unknownCall && !f.scratch)) && frameEscapes();
+      // A store just above a frame address that is handed out (a va_list
+      // over the incoming registers, a local buffer) is read too.
+      seenBy |= handedOutNear(f.lo);
+      for (const FrameRead &r : frameReads)
+        seenBy |= (!r.call || !f.scratch) && r.lo < f.hi && f.lo < r.hi;
+      if (seenBy) {
+        f.used = true;
+        push(f.st.getValue());
+      }
+    }
   }
 
   // 3. Parameters: argument registers in convention order, up to the last
   // one used, so positions match a C prototype.
+  if (sig.variadic) {
+    // The named arguments are parameters; al (the vector count tested
+    // before the saves) is not.
+    for (unsigned j = 0; j < vaNamedInt && j < intArgs.size(); ++j)
+      used.set(intArgs[j]);
+    for (unsigned j = 0; j < vaNamedFp && j < fpArgs.size(); ++j)
+      used.set(fpArgs[j]);
+    if (vaFpSaved)
+      used.reset(kRet);
+  }
   llvm::BitVector taken(kNumStateValues);
   auto addPrefix = [&](const std::vector<unsigned> &regs) {
     int last = -1;
@@ -1851,6 +2166,19 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
       args.push_back(llvm::Constant::getNullValue(t)); // token placeholder
     else if (arch.arch == common::Arch::X86_32 && i == 8)
       args.push_back(llvm::ConstantInt::get(t, 0x37f)); // x87 control word
+    else if (llvm::is_contained(sig.vaRegs, i)) {
+      // The caller's variadic arguments: unknown, but not undefined (an
+      // external value, like the segment bases; LLVM would fold a frozen
+      // poison to 0).
+      std::string gname = "va_" + arch.valueName(i);
+      llvm::GlobalVariable *g = m.getGlobalVariable(gname);
+      if (!g)
+        g = new llvm::GlobalVariable(m, t, /*isConstant=*/true,
+                                     llvm::GlobalValue::ExternalLinkage, nullptr, gname);
+      auto *ld = b.CreateLoad(t, g);
+      ld->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(ctx, {}));
+      args.push_back(ld);
+    }
     else
       args.push_back(llvm::PoisonValue::get(t));
   }
@@ -3194,11 +3522,53 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
       args.push_back(v);
       types.push_back(v->getType());
     };
+    unsigned namedArgs = 0; // variadic callee: its named arguments
     if (s) {
       for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
         add(state(intArgs[j]));
-      for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
-        add(state(fpArgs[j]));
+      if (s->variadic) {
+        // Extra arguments: the GPRs up to the last one the caller sets (a
+        // register as it came in, or undefined, is not set), then the
+        // named vector registers and as many more as al says.
+        auto set = [&](unsigned reg) {
+          llvm::Value *v = state(reg);
+          if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+            return false;
+          if (auto *a = llvm::dyn_cast<llvm::Argument>(v))
+            return !(a->getParent()->arg_size() == kNumStateValues && a->getArgNo() == reg) &&
+                   a->getName() != stateValueName(reg, archI.arch);
+          return true;
+        };
+        unsigned last = s->intArgs;
+        for (unsigned j = s->intArgs; j < intArgs.size(); ++j)
+          if (set(intArgs[j]))
+            last = j + 1;
+        // al: a constant, or a byte merged in (`or (and rax, ~0xff), N`).
+        unsigned nFp = s->fpArgs;
+        std::optional<uint64_t> al;
+        {
+          namespace pm = llvm::PatternMatch;
+          const llvm::APInt *c, *mask;
+          llvm::Value *v = state(kRet);
+          if (pm::match(v, pm::m_APInt(c)))
+            al = c->getZExtValue() & 0xff;
+          else if (pm::match(v, pm::m_c_Or(pm::m_And(pm::m_Value(), pm::m_APInt(mask)), pm::m_APInt(c))) &&
+                   (mask->getZExtValue() & 0xff) == 0)
+            al = c->getZExtValue() & 0xff;
+        }
+        if (al)
+          nFp = std::max<unsigned>(nFp, unsigned(std::min<uint64_t>(*al, fpArgs.size())));
+        for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
+          add(state(fpArgs[j]));
+        namedArgs = unsigned(args.size());
+        for (unsigned j = s->intArgs; j < last; ++j)
+          add(state(intArgs[j]));
+        for (unsigned j = s->fpArgs; j < nFp && j < fpArgs.size(); ++j)
+          add(state(fpArgs[j]));
+      } else {
+        for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
+          add(state(fpArgs[j]));
+      }
       // Stack arguments: the callee's entry rsp is the call's rsp.
       for (unsigned j = 0; j < s->stackArgs; ++j) {
         llvm::Value *at = b.CreateAdd(
@@ -3275,7 +3645,10 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                         : fpRet == 64  ? llvm::Type::getDoubleTy(ctx)
                         : fpRet == 32  ? llvm::Type::getFloatTy(ctx)
                                        : llvm::Type::getVoidTy(ctx);
-    auto *fty = llvm::FunctionType::get(retTy, types, false);
+    auto *fty = s && s->variadic
+                    ? llvm::FunctionType::get(
+                          retTy, llvm::ArrayRef<llvm::Type *>(types).take_front(namedArgs), true)
+                    : llvm::FunctionType::get(retTy, types, false);
     llvm::CallInst *nc;
     if (!name.empty()) {
       llvm::FunctionCallee callee = m.getOrInsertFunction(name, fty);
@@ -4136,8 +4509,11 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       nameStructArgs(*optMod, PrototypeDB::forImage(image), name, req.addr,
                      int64_t(0x10000 - 64 - push));
       // The printer names slots local_N from the same point.
-      if (llvm::Function *cf = optMod->getFunction(name))
+      if (llvm::Function *cf = optMod->getFunction(name)) {
         cf->addFnAttr("kraftwerk.entry_sp", std::to_string(0x10000 - 64 - push));
+        if (csig->variadic)
+          cf->addFnAttr("kraftwerk.variadic");
+      }
     }
     // Pseudo C of the C view (printer from remill-ir2c), before printLLVM
     // strips the debug lines that give its lines their addresses.
@@ -4241,6 +4617,7 @@ CallSummary service::summarizeFunction(const BinaryImage &image, uint64_t addr,
   out.returnsPair = sig->returnsPair;
   out.returnsFP = sig->returnsFP;
   out.complete = sig->complete;
+  out.variadic = sig->variadic;
   if (!sig->complete)
     out.source = sig->reason;
   return out;
@@ -4266,6 +4643,8 @@ std::string CallSummary::prototype(x86::Convention conv) const {
     add(stateValueName(fpRegs[j], arch));
   if (stackArgs)
     add("stack+" + std::to_string(stackArgs));
+  if (variadic)
+    add("...");
   return p + ")";
 }
 

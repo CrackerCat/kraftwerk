@@ -31,6 +31,10 @@ struct CallSummary {
   bool returnsPair = false;
   unsigned returnsFP = 0; // float (32) or double (64) in xmm0, if not rax
   bool complete = false;  // trustworthy: lifted without gaps, convention kept
+  /// A variadic function (SysV va_start save area): intArgs and fpArgs are
+  /// the named arguments; a caller passes more (the GPRs it sets, al
+  /// vector registers).
+  bool variadic = false;
   std::string source;     // "lifted", "import", or why it is unknown
   /// "i64 (rcx, rdx, xmm0, stack+1)" style prototype.
   std::string prototype(x86::Convention conv) const;

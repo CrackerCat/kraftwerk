@@ -88,8 +88,15 @@ std::optional<std::string> argnotes::cString(const BinaryImage &image, uint64_t 
   std::string out;
   for (size_t i = 0; i + unit <= b.size() && out.size() < 200; i += unit) {
     unsigned ch = b[i] | (unit == 2 ? b[i + 1] << 8 : 0);
-    if (ch == 0)
+    if (ch == 0) {
+      // Zeros in writable memory (.bss, a buffer filled at run time) are
+      // no string: print the address, not "".
+      if (out.empty())
+        for (const auto &sg : image.segments())
+          if (sg.writable && addr >= sg.addr && addr < sg.addr + sg.bytes.size())
+            return std::nullopt;
       return out;
+    }
     if (ch >= 0x80 || (ch < 0x20 && ch != '\n' && ch != '\t' && ch != '\r'))
       return std::nullopt;
     out += char(ch);

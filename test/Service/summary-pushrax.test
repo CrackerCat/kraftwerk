@@ -1,0 +1,15 @@
+# A callee that aligns the stack with `push rax` and drops the slot with
+# `pop rcx` into a dead register reads no rax: its summary is complete, so
+# a caller passes it exactly its three arguments (before, the caller passed
+# every argument register and took them, ymmh0-7 and rax as parameters).
+# Also: dlopen's mode prints as RTLD_ mode bits, and a buffer in .bss is
+# not the string "".
+# RUN: clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/pushrax.c -o %t.so
+# RUN: kraftwerk-server %t.so --tool=function_signature --tool-args='{"addr":"copy_chk"}' | FileCheck %s --check-prefix=CALLEE
+# CALLEE: copy_chk: i64 (rdi, rsi, rdx){{$}}
+# RUN: kraftwerk-server %t.so --tool=function_signature --tool-args='{"addr":"open_named"}' | FileCheck %s --check-prefix=CALLER
+# CALLER: open_named: i64 (rdi){{$}}
+# RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"open_named","view":"c"}' | FileCheck %s --check-prefix=C
+# C: uint64_t open_named(uint64_t rdi) {
+# C-NEXT: copy_chk(0x{{[0-9a-f]+}}, 0xff, rdi == 0 ? 0x{{[0-9a-f]+}} : rdi);
+# C-NEXT: dlopen(0x{{[0-9a-f]+}}, RTLD_LAZY | RTLD_GLOBAL);
