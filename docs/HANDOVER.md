@@ -700,8 +700,14 @@ unpacking, Studio view.
    printer's VarType honours it) and, for a record pointer, rewrites
    `inttoptr(v + C)` to `v->field` GEPs, then prints again. Studio: `y` on
    a variable opens Set type with the "variable" target. Test
-   `var-types.test`. Next: names in the mach/LLVM views, locals in the DEX
-   pseudo-Java.
+   `var-types.test`. Parameters without a prototype type take the type of
+   the library parameters they are passed as, if only one
+   (`SetEvent(rcx)` -> `HANDLE rcx`; InferTypes' `arg_types`), and a
+   function whose every return gives one typed value returns that type
+   (`BOOL`, `void *`; `inferred_ret`, the return prints without the
+   widening); lift-format 9; test `param-types-from-calls.test`. Studio's
+   `y` on a parameter opens the prototype. Next: names in the mach/LLVM
+   views, locals in the DEX pseudo-Java.
 3. **CVE matching**: use the removed (vulnerable) guard as evidence for
    "vulnerable", also under inferred layouts; locate changed functions in
    stripped binaries without strings (call-graph and constant

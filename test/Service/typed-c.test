@@ -20,11 +20,11 @@
 # ERR: == ERROR_ALREADY_EXISTS
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"rwx","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=ALLOC
 # ALLOC: LPVOID ret = VirtualAlloc(NULL, rcx, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
-# ALLOC-NEXT: return (uint64_t)ret;
+# ALLOC-NEXT: return ret;
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"ask","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=BOX
 # BOX: int ret = MessageBoxW(NULL, L"Sure?", L"kw-once", MB_YESNO | MB_ICONQUESTION)
 # An int zero-extended: through the unsigned type.
-# BOX-NEXT: return (uint64_t)(uint32_t)ret;
+# BOX-NEXT: return ret;
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"touch","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=HANDLE
 # HANDLE: HANDLE hObject;
 # HANDLE: hObject = CreateFileW(rcx, GENERIC_WRITE, FILE_SHARE_NONE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -79,7 +79,7 @@
 # SELF: #define FILE_SHARE_NONE 0
 # SELF: HANDLE CreateFileW(LPCWSTR lpFileName,
 # SELF: BOOL CloseHandle(HANDLE hObject);
-# SELF: uint64_t touch(uint64_t rcx) {
+# SELF: uint64_t touch(LPCWSTR rcx) {
 # Records the code reads through pointer typedefs (and chains of them) are
 # defined, not only declared.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"ImageRvaToVa","abi":"win64","view":"c","self_contained":true}' | grep -v '^;' > %t.nt.c

@@ -34,7 +34,12 @@ function shownSignature(func: bigint): string {
 export function SetTypeDialog({ addr, word }: { addr: bigint; word?: string }) {
   const s = getState();
   const func = s.func ? big(s.func.addr) : null;
-  const [target, setTarget] = useState<Target>(word && func !== null ? 'var' : func !== null ? 'func' : 'global');
+  // y on a parameter edits the prototype (prefilled with the shown one);
+  // on another variable, its own type.
+  const isParam = !!word && func !== null &&
+    new RegExp(`[(,*\\s]${word}\\s*[,)]`).test(shownSignature(func));
+  const [target, setTarget] = useState<Target>(
+    word && func !== null && !isParam ? 'var' : func !== null ? 'func' : 'global');
   const [varName, setVarName] = useState(word ?? '');
   const [decl, setDecl] = useState('');
   const [v, setV] = useState('');

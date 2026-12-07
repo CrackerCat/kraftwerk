@@ -1,0 +1,18 @@
+# A parameter passed straight to library calls of one parameter type takes
+# that type (SetEvent(rcx) -> HANDLE rcx); a function whose every return
+# gives one typed value returns that type (BOOL), but not a sum of it.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: printf 'LIBRARY kernel32.dll\nEXPORTS\nSetEvent\nCloseHandle\n' > %t/k32.def
+# RUN: llvm-dlltool -d %t/k32.def -l %t/k32.lib -m i386:x86-64
+# RUN: clang --target=x86_64-pc-windows-msvc -O2 -c %S/../Inputs/handles.c -o %t/h.obj
+# RUN: lld-link /nologo /entry:mainCRTStartup /subsystem:console /nodefaultlib %t/h.obj %t/k32.lib /out:%t/h.exe
+# RUN: kraftwerk-server %t/h.exe --tool=lift --tool-args='{"addr":"0x140001000","view":"c"}' | FileCheck %s --check-prefix=SUM
+# SUM: uint64_t sub_140001000(HANDLE rcx, HANDLE rdx) {
+# SUM-NEXT: SetEvent(rcx);
+# SUM-NEXT: BOOL ret_2 = SetEvent(rdx);
+# SUM-NEXT: return (uint64_t)(ret_2 + 1);
+# RUN: kraftwerk-server %t/h.exe --tool=lift --tool-args='{"addr":"0x140001020","view":"c"}' | FileCheck %s --check-prefix=RES
+# RES: BOOL sub_140001020(HANDLE rcx, HANDLE rdx) {
+# RES-NEXT: CloseHandle(rcx);
+# RES-NEXT: BOOL ret_2 = CloseHandle(rdx);
+# RES-NEXT: return ret_2;

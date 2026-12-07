@@ -13,13 +13,13 @@
 # RUN: kraftwerk-server %t.so --tool=function_signature --tool-args='{"addr":"report"}' | FileCheck %s --check-prefix=SIG3
 # SIG3: report: i64 (rdi, xmm0){{$}}
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"snprintf_chk","view":"c"}' | FileCheck %s --check-prefix=BODY
-# BODY: uint64_t snprintf_chk(uint64_t rdi, uint64_t rsi, uint64_t rdx, ...) {
+# BODY: uint64_t snprintf_chk(char *rdi, size_t rsi, const char *rdx, ...) {
 # BODY: = va_rcx;
 # BODY: if ((va_rax & 0xff) != 0) {
 # BODY-NEXT: = va_xmm0;
 # BODY: vsnprintf(rdi, rsi, rdx,
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"open_lib","view":"c"}' | FileCheck %s --check-prefix=CALL
-# CALL: uint64_t open_lib(uint64_t rdi, uint64_t rsi) {
+# CALL: void *open_lib(uint64_t rdi, uint64_t rsi) {
 # CALL-NEXT: snprintf_chk(&g_buf, 0xff, 0x{{[0-9a-f]+}}, rdi == 0 ? 0x{{[0-9a-f]+}} : rdi, rsi & 0xffffffff);
 # RUN: kraftwerk-server %t.so --tool=lift --tool-args='{"addr":"report_twice","view":"c"}' | FileCheck %s --check-prefix=FP
 # FP: uint64_t report_twice(uint64_t rdi, unsigned __int128 xmm0) {

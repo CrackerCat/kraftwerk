@@ -1551,6 +1551,8 @@ class Printer {
   // Kraftwerk: types and names of values from the platform types (see
   // InferTypes); VarType is the declared type of a printed value.
   std::map<const llvm::Value *, std::string> var_types, name_hints;
+  std::map<const llvm::Argument *, std::string> arg_types; // Kraftwerk: from library calls
+  std::string inferred_ret; // Kraftwerk: the return values' one type
   std::set<const llvm::Value *> signed_vars, pointer_vars;
   std::map<const void *, std::string> local_types;
   // Kraftwerk: a typed value whose only use is a phi of another block,
@@ -2245,6 +2247,79 @@ void Printer::InferTypes() {
           taken.insert(l.name);
         }
       }
+  }
+  // Kraftwerk: parameters without a prototype type that are passed as
+  // library parameters of one type only (SetEvent(rcx) -> HANDLE rcx).
+  std::map<const llvm::Argument *, std::pair<std::set<std::string>, const llvm::json::Value *>> argUse;
+  for (auto &bb : F)
+    for (auto &i : bb) {
+      auto *c = llvm::dyn_cast<llvm::CallBase>(&i);
+      const llvm::json::Object *e = c ? LibFunc(c) : nullptr;
+      const llvm::json::Array *ps = e ? e->getArray("params") : nullptr;
+      if (!ps)
+        continue;
+      for (unsigned k = 0; k < c->arg_size() && k < ps->size(); ++k) {
+        const llvm::json::Object *p = (*ps)[k].getAsObject();
+        const llvm::json::Value *t = p ? p->get("type") : nullptr;
+        auto *a = llvm::dyn_cast<llvm::Argument>(root(c->getArgOperand(k)));
+        if (!t || !a)
+          continue;
+        argUse[a].first.insert(lib->spell(*t));
+        argUse[a].second = t;
+      }
+    }
+  for (auto &[a, u] : argUse) {
+    if (a->getArgNo() < param_types.size() && !param_types[a->getArgNo()].empty())
+      continue;
+    if (u.first.size() != 1)
+      continue;
+    const std::string &t = *u.first.begin();
+    bool ident = std::isalpha((unsigned char)t[0]) || t[0] == '_';
+    for (char ch : t)
+      ident = ident && (std::isalnum((unsigned char)ch) || ch == '_' || ch == ' ' || ch == '*');
+    auto lay = lib->layout(*u.second);
+    if (!ident || t == "void" || !(lay.cls == lay.Int || lay.cls == lay.Pointer))
+      continue;
+    // The register holds the whole value: a 64-bit argument for a 32-bit
+    // type is fine only if every use truncates it (the type's width).
+    unsigned w = Width(a->getType());
+    if (lay.size * 8 != w) {
+      bool truncOnly = lay.size * 8 < w && !a->use_empty();
+      for (const llvm::User *us : a->users()) {
+        auto *tr = llvm::dyn_cast<llvm::TruncInst>(us);
+        truncOnly &= tr && Width(tr->getType()) == lay.size * 8;
+      }
+      if (!truncOnly)
+        continue;
+    }
+    if (lay.cls == lay.Pointer && !arithmeticFree(a, arithmeticFree, 0))
+      continue;
+    if (lay.cls == lay.Int && lay.isSigned && !signedOk(a))
+      continue;
+    arg_types[a] = t;
+  }
+  // Kraftwerk: the return type, when every return gives a value of one
+  // inferred type (possibly widened to the return register).
+  if (ret_type.empty() && !F.getReturnType()->isVoidTy()) {
+    std::set<std::string> rts;
+    bool all = true;
+    for (auto &bb : F)
+      if (auto *r = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator())) {
+        const llvm::Value *v = r->getReturnValue();
+        if (auto *z = llvm::dyn_cast_or_null<llvm::CastInst>(v);
+            z && (llvm::isa<llvm::ZExtInst>(z) || llvm::isa<llvm::SExtInst>(z)))
+          v = z->getOperand(0);
+        else if (v)
+          v = root(v);
+        auto it = v ? var_types.find(v) : var_types.end();
+        if (it == var_types.end()) {
+          all = false;
+          break;
+        }
+        rts.insert(it->second);
+      }
+    if (all && rts.size() == 1)
+      inferred_ret = *rts.begin();
   }
 }
 
@@ -3486,6 +3561,20 @@ std::string Printer::Print() {
             src = c->getOperand(0);
           if (pointer_vars.count(src))
             e = Cast(CType(rv->getType()), e);
+          // Kraftwerk: an inferred return type: the value itself, without
+          // the widening to the return register.
+          if (!inferred_ret.empty()) {
+            const llvm::Value *v = rv;
+            while (auto *c = llvm::dyn_cast<llvm::CastInst>(v)) {
+              auto it = var_types.find(v);
+              if (it != var_types.end() && it->second == inferred_ret)
+                break;
+              v = c->getOperand(0);
+            }
+            auto it = var_types.find(v);
+            if (it != var_types.end() && it->second == inferred_ret)
+              e = Value(v);
+          }
           stmt("return " + e.s + ";");
         } else if (multi && !flat) {
           stmt("return;");
@@ -4099,16 +4188,18 @@ std::string Printer::Print() {
   } else {
     const std::string rt = F.getReturnType()->isVoidTy() ? "void"
                            : !ret_type.empty()          ? ret_type
+                           : !inferred_ret.empty()      ? inferred_ret
                                                         : CType(F.getReturnType());
     if (!display_name.empty() && display_name != F.getName())
       out << "// " << F.getName().str() << "\n";
-    out << (rt.empty() ? "UNSUPPORTED_TYPE" : rt) << " "
+    out << (rt.empty() ? "UNSUPPORTED_TYPE" : rt) << (!rt.empty() && rt.back() == '*' ? "" : " ")
         << (display_name.empty() ? F.getName().str() : display_name) << "(";
     int k = 0;
     for (auto &a : F.args()) {
       // Kraftwerk: the prototype's type, void * for other pointers.
       std::string t = a.getArgNo() < param_types.size() && !param_types[a.getArgNo()].empty()
                           ? param_types[a.getArgNo()]
+                      : arg_types.count(&a) ? arg_types[&a]
                       : a.getType()->isPointerTy() ? "void *"
                                                    : CType(a.getType());
       out << (k++ ? ", " : "") << t << (t.back() == '*' ? "" : " ") << names[&a];
