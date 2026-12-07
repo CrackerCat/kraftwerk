@@ -2,6 +2,7 @@
 // server's line map, highlighting of the lines that belong to the cursor's
 // instruction, and click-to-navigate.
 
+import { hoverEnd, hoverName } from './TypeHover';
 import { useEffect, useRef } from 'react';
 import { EditorState, RangeSetBuilder, StateEffect, StateField, type Extension } from '@codemirror/state';
 import {
@@ -246,13 +247,15 @@ export interface CodeViewProps {
   /** N on an identifier (the word at the cursor): rename it. `line` and
    *  `col` (1-based, UTF-16 units) are where the cursor is. */
   onRenameWord?: (word: string, line: number, col: number) => void;
+  /** y on a word (the C view: set a variable's type); false: not handled. */
+  onTypeWord?: (word: string) => boolean;
   /** Scroll to this 1-based line (and select it) when it changes. */
   scrollToLine?: { line: number; seq: number };
   /** The cursor moved to this 1-based line. */
   onCursorLine?: (line: number) => void;
 }
 
-export function CodeView({ text, addrs, srcLines, language, highlight, onAddrClick, funcLinks, currentFuncAddr, localVars, demangled, onFuncClick, showLineNumbers = true, marks, lineBadges, onRenameWord, scrollToLine, onCursorLine }: CodeViewProps) {
+export function CodeView({ text, addrs, srcLines, language, highlight, onAddrClick, funcLinks, currentFuncAddr, localVars, demangled, onFuncClick, showLineNumbers = true, marks, lineBadges, onRenameWord, onTypeWord, scrollToLine, onCursorLine }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
@@ -261,6 +264,8 @@ export function CodeView({ text, addrs, srcLines, language, highlight, onAddrCli
   funcClickRef.current = onFuncClick;
   const renameRef = useRef(onRenameWord);
   renameRef.current = onRenameWord;
+  const typeRef = useRef(onTypeWord);
+  typeRef.current = onTypeWord;
   const cursorRef = useRef(onCursorLine);
   cursorRef.current = onCursorLine;
   const addrRef = useRef<string[]>(addrs ?? []);
@@ -282,6 +287,14 @@ export function CodeView({ text, addrs, srcLines, language, highlight, onAddrCli
       search({ top: true }),
       highlightSelectionMatches(),
       keymap.of([{
+        key: 'y',
+        run: (v) => {
+          if (!typeRef.current) return false;
+          const w = v.state.wordAt(v.state.selection.main.head);
+          if (!w) return false;
+          return typeRef.current(v.state.sliceDoc(w.from, w.to));
+        },
+      }, {
         key: 'n',
         run: (v) => {
           if (!renameRef.current) return false;
@@ -301,6 +314,18 @@ export function CodeView({ text, addrs, srcLines, language, highlight, onAddrCli
           cursorRef.current(u.state.doc.lineAt(u.state.selection.main.head).number);
       }),
       EditorView.domEventHandlers({
+        // A called name under the mouse: its type library entry (TypeHover).
+        mousemove(e, v) {
+          const pos = v.posAtCoords({ x: e.clientX, y: e.clientY }, false);
+          const w = pos == null ? null : v.state.wordAt(pos);
+          if (!w) { hoverEnd(); return false; }
+          const word = v.state.sliceDoc(w.from, w.to);
+          const after = v.state.sliceDoc(w.to, Math.min(w.to + 2, v.state.doc.length)).trimStart();
+          if (after.startsWith('(') && /^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) hoverName(word, e.clientX, e.clientY);
+          else hoverEnd();
+          return false;
+        },
+        mouseleave() { hoverEnd(); return false; },
         mousedown(e, v) {
           if (e.button !== 0 || e.detail < 1) return false;
           if ((e.target as HTMLElement | null)?.closest('.cm-func-link') && e.detail === 1 && !e.altKey)

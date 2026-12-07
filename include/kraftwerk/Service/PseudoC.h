@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,9 @@ class TypeLibrary;
 
 struct PseudoC {
   std::string text;
+  /// The main function's variables: printed name -> the value it stands
+  /// for (valid while the function lives).
+  std::map<std::string, const llvm::Value *> values;
   std::vector<uint64_t> lineAddrs; // per line: the instruction address (0: none)
   unsigned unsupported = 0;        // constructs printed as UNSUPPORTED(...)
 };

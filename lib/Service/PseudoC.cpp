@@ -193,6 +193,8 @@ class Printer {
   std::vector<std::string> param_first_fields;
   const kraftwerk::service::PrototypeDB *types = nullptr; // Kraftwerk: platform types
   uint64_t entry_addr = 0; // Kraftwerk: the function's address (its applied locals)
+  // Kraftwerk: the printed names of values (printPseudoC's `values`).
+  const std::map<const llvm::Value *, std::string> &Names() const { return names; }
   kraftwerk::service::StringReader read_string;
   bool uses_null = false;
   // Kraftwerk: induction variables of loops (header -> IV), detected before
@@ -1627,6 +1629,12 @@ class Printer {
     return &it->second;
   }
   std::string VarType(const llvm::Value *v) const {
+    // Kraftwerk: a type the user applied to the variable (kraftwerk.ctype).
+    if (auto *i = llvm::dyn_cast<llvm::Instruction>(v))
+      if (auto *md = i->getMetadata("kraftwerk.ctype"))
+        if (md->getNumOperands())
+          if (auto *s = llvm::dyn_cast<llvm::MDString>(md->getOperand(0)))
+            return s->getString().str();
     auto it = var_types.find(v);
     return it != var_types.end() ? it->second : CType(v->getType());
   }
@@ -4187,6 +4195,7 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
   std::set<const llvm::BasicBlock *> disabled;
   std::string text;
   unsigned unsupported = 0;
+  std::map<std::string, const llvm::Value *> values;
   for (int round = 0; round < 8; ++round) {
     Printer p(f);
     p.base = base;
@@ -4201,12 +4210,17 @@ kraftwerk::service::PseudoC kraftwerk::service::printPseudoC(
       p.display_name = proto->name;
     text = p.Print();
     unsupported = unsigned(p.unsupported);
+    values.clear();
+    for (const auto &[v, n] : p.Names())
+      if (!llvm::isa<llvm::Constant>(v))
+        values.emplace(n, v);
     if (p.iv_conflicts.empty())
       break;
     disabled.insert(p.iv_conflicts.begin(), p.iv_conflicts.end());
   }
   PseudoC out;
   out.unsupported = unsupported;
+  out.values = std::move(values);
   // Split the address markers off the lines.
   llvm::StringRef rest(text);
   while (!rest.empty()) {

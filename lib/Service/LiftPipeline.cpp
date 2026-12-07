@@ -2636,6 +2636,71 @@ static std::optional<Prototype> calleePrototype(const PrototypeDB &db, const llv
   return p;
 }
 
+/// Types the user applied to the pseudo C temporaries of `func`
+/// (PrototypeDB::appliedTemps, keyed by stable keys): the values the
+/// printer named so get `kraftwerk.ctype` (their declared type); a pointer
+/// to a known record also gets its fields (`p->len`) where the code adds a
+/// constant to it and dereferences. True if something changed (print again).
+bool retypeTemps(const PseudoC &pc, const PrototypeDB &db, uint64_t func) {
+  std::vector<PrototypeDB::AppliedVar> temps = db.appliedTemps(func);
+  if (temps.empty())
+    return false;
+  std::map<std::string, std::string> byKey;
+  for (const auto &[printer, key] : stableVarKeys(pc.text, pc.lineAddrs))
+    byKey[key] = printer;
+  bool changed = false;
+  for (const PrototypeDB::AppliedVar &t : temps) {
+    std::string name = llvm::StringRef(t.key).starts_with("@")
+                           ? (byKey.count(t.key) ? byKey[t.key] : std::string())
+                           : t.key;
+    auto it = pc.values.find(name);
+    auto *v = it == pc.values.end()
+                  ? nullptr
+                  : llvm::dyn_cast<llvm::Instruction>(const_cast<llvm::Value *>(it->second));
+    if (!v || !(v->getType()->isIntegerTy() || v->getType()->isPointerTy()))
+      continue;
+    llvm::LLVMContext &ctx = v->getContext();
+    v->setMetadata("kraftwerk.ctype", llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, t.type)}));
+    changed = true;
+    // Fields through a record pointer: v + C dereferenced -> v->field.
+    const RecordType *rec = db.recordForType(t.type, true);
+    if (!rec || !v->getType()->isIntegerTy(64))
+      continue;
+    std::vector<std::pair<llvm::IntToPtrInst *, int64_t>> sites;
+    for (llvm::User *u : v->users()) {
+      if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(u)) {
+        sites.push_back({ip, 0});
+        continue;
+      }
+      auto *add = llvm::dyn_cast<llvm::BinaryOperator>(u);
+      auto *k = add && add->getOpcode() == llvm::Instruction::Add
+                    ? llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))
+                    : nullptr;
+      if (!k)
+        continue;
+      for (llvm::User *w : add->users())
+        if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(w))
+          sites.push_back({ip, k->getSExtValue()});
+    }
+    for (auto [ip, off] : sites) {
+      if (off < 0 || off >= int64_t(rec->size))
+        continue;
+      std::string field = rec->fieldAt(off);
+      if (field.empty())
+        continue;
+      llvm::IRBuilder<> b(ip);
+      llvm::Value *base = b.CreateIntToPtr(v, b.getPtrTy());
+      auto *gep = llvm::cast<llvm::Instruction>(
+          b.CreateGEP(b.getInt8Ty(), base, b.getInt64(off), name + "->" + field));
+      gep->setMetadata("kraftwerk.struct", llvm::MDNode::get(ctx, {}));
+      markField(gep, rec->name, field);
+      ip->replaceAllUsesWith(gep);
+      ip->eraseFromParent();
+    }
+  }
+  return changed;
+}
+
 /// Debug info's register-held variables as names of pseudo C temporaries:
 /// a line `tN = ...` (or `T tN = ...`) at address A whose instruction ends
 /// where exactly one variable's register range starts names tN after it.
@@ -4826,15 +4891,20 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                 first = r->fieldAt(0);
             firsts.push_back(first);
           }
-        PseudoC pc = printPseudoC(*cf, base, ptypes,
-                                  csig->returnsRax || csig->returnsFP
-                                      ? csig->retType.spelling
-                                      : "",
-                                  firsts, &PrototypeDB::forImage(image),
-                                  [&image](uint64_t addr, unsigned unit) {
-                                    return argnotes::cString(image, addr, unit);
-                                  },
-                                  req.addr);
+        auto printC = [&] {
+          return printPseudoC(*cf, base, ptypes,
+                              csig->returnsRax || csig->returnsFP ? csig->retType.spelling : "",
+                              firsts, &PrototypeDB::forImage(image),
+                              [&image](uint64_t addr, unsigned unit) {
+                                return argnotes::cString(image, addr, unit);
+                              },
+                              req.addr);
+        };
+        PseudoC pc = printC();
+        // Types the user applied to temporaries (var:FUNC:KEY): found by
+        // their stable keys in this text, tagged, printed again.
+        if (retypeTemps(pc, PrototypeDB::forImage(image), req.addr))
+          pc = printC();
         // Win32 decorations are not C names: _f@8 (stdcall), @f@12
         // (fastcall) print as f.
         if (llvm::StringRef n = name;

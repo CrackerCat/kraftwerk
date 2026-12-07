@@ -1,0 +1,20 @@
+# A type applied to a pseudo C temporary (apply_type var:FUNC:NAME, Studio's
+# y on a variable): stored under the variable's stable key, declared with
+# it, and a record pointer names the fields used through it.
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=x86_64-linux-gnu -O2 -fPIC -shared -nostdlib -fno-stack-protector -fvisibility=hidden -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all %S/../Inputs/retype.c -o %t/r.so
+# RUN: kraftwerk-server %t/r.so --tool=lift --tool-args='{"addr":"score","view":"c"}' | FileCheck %s --check-prefix=BEFORE
+# BEFORE: uint64_t ret = find_item();
+# BEFORE-NEXT: *(uint32_t *)ret * *(uint32_t *)(ret + 4)
+# RUN: kraftwerk-server %t/r.so --tool=define_types --tool-args='{"text":"struct item { int key; int weight; struct item *next; };"}'
+# RUN: kraftwerk-server %t/r.so --tool=apply_type --tool-args='{"target":"var:score:ret","decl":"struct item *"}' | FileCheck %s --check-prefix=APPLY
+# APPLY: applied var:{{[0-9A-F]+}}:@{{[0-9A-F]+}}.0
+# RUN: kraftwerk-server %t/r.so --tool=lift --tool-args='{"addr":"score","view":"c"}' | FileCheck %s --check-prefix=AFTER
+# AFTER: struct item *ret = find_item();
+# AFTER-NEXT: = ret->key * ret->weight + 1 + {{.*}}(ret->next == NULL);
+# Not a temporary: an error that says what to use instead.
+# RUN: kraftwerk-server %t/r.so --tool=apply_type --tool-args='{"target":"var:score:nosuch","decl":"int"}' | FileCheck %s --check-prefix=NOTEMP
+# NOTEMP: error: nosuch is not a temporary of score (parameters: apply a prototype
+# Removing it restores the integer.
+# RUN: kraftwerk-server %t/r.so --tool=apply_type --tool-args='{"target":"var:score:ret","decl":""}'
+# RUN: kraftwerk-server %t/r.so --tool=lift --tool-args='{"addr":"score","view":"c"}' | FileCheck %s --check-prefix=BEFORE

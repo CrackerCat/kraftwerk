@@ -351,7 +351,7 @@ export function Dialogs() {
     case 'agentSettings': return <AgentSettingsDialog />;
     case 'nameAll': return getState().session?.kind === 'js' ? <NameAllJsDialog /> : <NameAllDialog />;
     case 'nameAllDex': return <NameAllDexDialog />;
-    case 'setType': return <SetTypeDialog addr={d.addr ?? getState().cursor ?? 0n} />;
+    case 'setType': return <SetTypeDialog addr={d.addr ?? getState().cursor ?? 0n} word={d.word} />;
     case 'userTypes': return <UserTypesDialog />;
     case 'debugInfo': return <DebugInfoDialog />;
   }

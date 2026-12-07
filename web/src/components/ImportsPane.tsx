@@ -1,6 +1,7 @@
 // Imports and exports of the open binary, with prototypes from the platform
 // headers (or the C++ mangling, or the analysis for exports).
 
+import { hoverEnd, hoverName } from './TypeHover';
 import { useEffect, useMemo, useState } from 'react';
 import { api, big, type ImportInfo, type ExportInfo } from '../api';
 import { navigate, setState, useStore } from '../store';
@@ -83,7 +84,8 @@ export function ImportsPane() {
               {r.demangled && r.prototype
                 ? <span className="imp-name imp-cxx">{r.prototype}</span>
                 : <>
-                    <span className="imp-name">{r.demangled ?? r.name}</span>
+                    <span className="imp-name" onMouseEnter={(e) => hoverName(r.name, e.clientX, e.clientY)}
+                          onMouseLeave={hoverEnd}>{r.demangled ?? r.name}</span>
                     <span className="imp-proto">{r.prototype ? protoTail(r.prototype, r.name) : 'no prototype'}</span>
                   </>}
             </div>

@@ -782,10 +782,11 @@ std::vector<Tool> makeTools() {
                "('target' global:ADDR or global:NAME, 'decl' a type name such as 'struct "
                "config', 'var' its name) or to a stack variable ('target' "
                "local:FUNC:OFFSET, OFFSET from the stack pointer on entry as in "
-               "local_68 -> -68). Record types name the object's fields in the "
+               "local_68 -> -68) or to a pseudo C temporary ('target' var:FUNC:NAME, NAME as "
+               "shown, e.g. var:main:t3 with 'decl' 'struct item *'). Record types name the object's fields in the "
                "pseudo C. An empty 'decl' removes the type. Without arguments, "
                "lists the applied types.",
-               schema({{"target", prop("string", "function address or name, global:ADDR or local:FUNC:OFFSET")},
+               schema({{"target", prop("string", "function address or name, global:ADDR, local:FUNC:OFFSET or var:FUNC:NAME")},
                        {"decl", prop("string", "prototype or type name; empty removes")},
                        {"var", prop("string", "the variable's name (globals, locals)")}}),
                [](ToolContext &ctx, const json::Object &a) {
@@ -798,7 +799,8 @@ std::vector<Tool> makeTools() {
                  }
                  std::string key = target;
                  llvm::StringRef tr(target);
-                 if (!tr.starts_with("global:") && !tr.starts_with("local:") && !tr.starts_with("func:")) {
+                 if (!tr.starts_with("global:") && !tr.starts_with("local:") && !tr.starts_with("func:") &&
+                     !tr.starts_with("var:")) {
                    auto addr = ctx.session.addressOf(target);
                    if (!addr)
                      return "unknown function '" + target + "'\n";
@@ -815,6 +817,29 @@ std::vector<Tool> makeTools() {
                    auto [f, off] = tr.drop_front(6).split(':');
                    if (auto addr = ctx.session.addressOf(f.str()))
                      key = "local:" + llvm::utohexstr(*addr, true) + ":" + off.str();
+                 } else if (tr.starts_with("var:")) {
+                   // var:FUNC:NAME, NAME a pseudo C variable as shown: stored
+                   // under its stable key (survives other lift options).
+                   auto [f, var] = tr.drop_front(4).split(':');
+                   auto addr = ctx.session.addressOf(f.str());
+                   if (!addr)
+                     return "unknown function '" + f.str() + "'\n";
+                   if (!var.starts_with("@")) {
+                     std::string text = liftToolText(ctx, json::Object{{"addr", hex(*addr)}, {"view", "c"}});
+                     auto keys = parseVarKeys(text);
+                     std::string printer = var.str();
+                     for (const auto &[p, n] : resolveVarNames(ctx.session.varNames(*addr), keys))
+                       if (n == var)
+                         printer = p;
+                     auto k = keys.find(printer);
+                     if (k == keys.end())
+                       return "error: " + var.str() + " is not a temporary of " + ctx.session.displayName(*addr) +
+                              " (parameters: apply a prototype to the function; stack slots: local:FUNC:OFFSET)\n";
+                     var = k->second;
+                     key = "var:" + llvm::utohexstr(*addr, true) + ":" + k->second;
+                   } else {
+                     key = "var:" + llvm::utohexstr(*addr, true) + ":" + var.str();
+                   }
                  }
                  std::string err = ctx.session.applyType(key, argStr(a, "decl"), argStr(a, "var"));
                  if (!err.empty())

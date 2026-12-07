@@ -74,7 +74,8 @@ std::optional<std::string> appliedLine(const std::string &key, const Session::Ap
       *funcName = f->getString("name").value_or("").str();
     return libraryLine("applied", key, json::Object{{"func", std::move(*f)}});
   }
-  if (llvm::StringRef(key).starts_with("global:") || llvm::StringRef(key).starts_with("local:")) {
+  if (llvm::StringRef(key).starts_with("global:") || llvm::StringRef(key).starts_with("local:") ||
+      llvm::StringRef(key).starts_with("var:")) {
     auto t = parseCTypeName(a.decl, lib, error, &extra);
     if (!t)
       return std::nullopt;
@@ -87,7 +88,7 @@ std::optional<std::string> appliedLine(const std::string &key, const Session::Ap
       o["var"] = a.var;
     return libraryLine("applied", key, o);
   }
-  error = "unknown key '" + key + "' (func:ADDR, global:ADDR or local:FUNC:OFFSET)";
+  error = "unknown key '" + key + "' (func:ADDR, global:ADDR, local:FUNC:OFFSET or var:FUNC:KEY)";
   return std::nullopt;
 }
 
@@ -231,6 +232,12 @@ static std::string canonicalKey(llvm::StringRef key) {
     auto a = hexOf(f, false), o = hexOf(off, true);
     if (a && o)
       return "local:" + *a + ":" + *o;
+  } else if (kind == "var") {
+    // var:FUNC:KEY, KEY a temporary's stable key ("@1348.0") or name.
+    auto [f, k] = rest.split(':');
+    auto a = hexOf(f, false);
+    if (a && !k.empty())
+      return "var:" + *a + ":" + k.str();
   }
   return "";
 }
@@ -239,7 +246,7 @@ std::string Session::applyType(const std::string &rawKey, const std::string &dec
                                const std::string &var) {
   std::string key = canonicalKey(rawKey);
   if (key.empty())
-    return "malformed key '" + rawKey + "' (func:ADDR, global:ADDR or local:FUNC:OFFSET)";
+    return "malformed key '" + rawKey + "' (func:ADDR, global:ADDR, local:FUNC:OFFSET or var:FUNC:KEY)";
   auto applied = appliedTypes();
   std::string funcName;
   if (decl.empty()) {

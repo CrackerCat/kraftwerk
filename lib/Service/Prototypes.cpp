@@ -269,6 +269,8 @@ static std::vector<PrototypeDB::AppliedVar> appliedVars(const PrototypeDB &db,
     if (llvm::StringRef(prefix).starts_with("global:")) {
       if (rest.getAsInteger(16, v.addr))
         continue;
+    } else if (llvm::StringRef(prefix).starts_with("var:")) {
+      v.key = rest.str();
     } else {
       bool neg = rest.consume_front("-");
       uint64_t off = 0;
@@ -293,6 +295,10 @@ std::vector<PrototypeDB::AppliedVar> PrototypeDB::appliedGlobals() const {
 
 std::vector<PrototypeDB::AppliedVar> PrototypeDB::appliedLocals(uint64_t func) const {
   return appliedVars(*this, lib, "local:" + llvm::utohexstr(func, true) + ":");
+}
+
+std::vector<PrototypeDB::AppliedVar> PrototypeDB::appliedTemps(uint64_t func) const {
+  return appliedVars(*this, lib, "var:" + llvm::utohexstr(func, true) + ":");
 }
 
 /// The ARM EABI run-time helpers (division, 64-bit arithmetic, soft-float,

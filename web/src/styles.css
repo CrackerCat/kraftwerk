@@ -705,3 +705,11 @@ textarea.user-types { width: min(760px, 80vw); min-height: 280px; resize: vertic
 .applied-row { display: flex; gap: 10px; align-items: center; padding: 1px 0; }
 .applied-row a { cursor: pointer; color: var(--accent); min-width: 190px; }
 .applied-row span { flex: 1; }
+
+/* The type library box over a function name (TypeHover). */
+.type-hover { position: fixed; z-index: 1000; max-width: 640px; max-height: 60vh; overflow: auto;
+  background: var(--bg2); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 4px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35); padding: 6px 10px; font-size: 12px; }
+.type-hover .types-text { margin: 2px 0 6px; }
+.type-hover-foot { display: flex; justify-content: space-between; gap: 12px; border-top: 1px solid var(--border);
+  padding-top: 3px; margin-top: 2px; }

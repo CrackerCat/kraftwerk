@@ -124,6 +124,8 @@ export interface State {
   xrefsFor: bigint | null;
   /** The entry the Types pane shows (set by other panes to open one). */
   typeFocus: { kind: 'func' | 'type' | 'consts'; name: string } | null;
+  /** The type library box shown for a function name under the mouse. */
+  typeHover: { name: string; x: number; y: number } | null;
   /** Import slots by address ("KERNEL32.dll!CreateFileW"), for names. */
   importNames: Map<bigint, string>;
   summaries: Map<string, Summary>;
@@ -181,6 +183,7 @@ let state: State = {
   status: '',
   xrefsFor: null,
   typeFocus: null,
+  typeHover: null,
   importNames: new Map(),
   summaries: new Map(),
   analysis: null,

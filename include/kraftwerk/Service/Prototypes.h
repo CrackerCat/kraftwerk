@@ -128,9 +128,12 @@ public:
     unsigned size = 0;
     const RecordType *rec = nullptr; // the record, if it is one
     std::string var;    // the variable's name (may be empty)
+    std::string key;    // temporary: its stable key (VarNames.h) or printer name
   };
   std::vector<AppliedVar> appliedGlobals() const;
   std::vector<AppliedVar> appliedLocals(uint64_t func) const;
+  /// Types of a function's pseudo C temporaries ("var:FUNC:KEY").
+  std::vector<AppliedVar> appliedTemps(uint64_t func) const;
 
   bool loaded() const { return lib != nullptr; }
   /// The type library behind it (null if none loads).

@@ -8,7 +8,7 @@ import { Modal } from './Dialogs';
 
 const close = () => setState({ dialog: null });
 
-type Target = 'func' | 'global' | 'local';
+type Target = 'func' | 'global' | 'local' | 'var';
 
 /** "local_30", "-30", "-0x30" -> "-30" (hex, from the entry stack pointer). */
 function offsetOf(s: string): string | null {
@@ -31,10 +31,11 @@ function shownSignature(func: bigint): string {
   return '';
 }
 
-export function SetTypeDialog({ addr }: { addr: bigint }) {
+export function SetTypeDialog({ addr, word }: { addr: bigint; word?: string }) {
   const s = getState();
   const func = s.func ? big(s.func.addr) : null;
-  const [target, setTarget] = useState<Target>(func !== null ? 'func' : 'global');
+  const [target, setTarget] = useState<Target>(word && func !== null ? 'var' : func !== null ? 'func' : 'global');
+  const [varName, setVarName] = useState(word ?? '');
   const [decl, setDecl] = useState('');
   const [v, setV] = useState('');
   const [offset, setOffset] = useState('');
@@ -44,6 +45,7 @@ export function SetTypeDialog({ addr }: { addr: bigint }) {
   const key = (): string | null => {
     if (target === 'func') return func === null ? null : `func:${hex(func)}`;
     if (target === 'global') return `global:${hex(addr)}`;
+    if (target === 'var') return func === null || !varName.trim() ? null : `var:${hex(func)}:${varName.trim()}`;
     const o = offsetOf(offset);
     return func === null || o === null ? null : `local:${hex(func)}:${o}`;
   };
@@ -62,9 +64,16 @@ export function SetTypeDialog({ addr }: { addr: bigint }) {
 
   const apply = async (remove = false) => {
     const k = key();
-    if (!k) { setErr(target === 'local' ? 'Give the stack offset (-30 or local_30).' : 'The cursor is not in a function.'); return; }
+    if (!k) { setErr(target === 'local' ? 'Give the stack offset (-30 or local_30).' : target === 'var' ? 'Give the variable.' : 'The cursor is not in a function.'); return; }
     try {
-      await api.applyType(k, remove ? '' : decl.trim(), v.trim());
+      if (target === 'var') {
+        // The tool finds the variable as shown and keys it by where it is
+        // set (the type survives other lift options).
+        const out = await api.tool('apply_type', { target: k, decl: remove ? '' : decl.trim() });
+        if (out.startsWith('error') || out.startsWith('unknown')) throw new Error(out.replace(/^error:\s*/, '').trim());
+      } else {
+        await api.applyType(k, remove ? '' : decl.trim(), v.trim());
+      }
       close();
       await userTypesChanged();
     } catch (e: any) { setErr(String(e.message ?? e)); }
@@ -79,8 +88,12 @@ export function SetTypeDialog({ addr }: { addr: bigint }) {
           <option value="func" disabled={func === null}>prototype of {fname || 'the function'}</option>
           <option value="global">global at {hex(addr)}</option>
           <option value="local" disabled={func === null}>stack variable of {fname || 'the function'}</option>
+          <option value="var" disabled={func === null}>variable of {fname || 'the function'} (pseudo C)</option>
         </select>
       </div>
+      {target === 'var' &&
+        <div className="row"><label>Variable</label>
+          <input type="text" className="mono" value={varName} onChange={(e) => setVarName(e.target.value)} placeholder="t3" /></div>}
       {target === 'local' &&
         <div className="row"><label>Offset</label>
           <input type="text" value={offset} onChange={(e) => setOffset(e.target.value)} placeholder="local_30 or -30" /></div>}
@@ -88,14 +101,16 @@ export function SetTypeDialog({ addr }: { addr: bigint }) {
         <input type="text" autoFocus className="mono" value={decl} onChange={(e) => setDecl(e.target.value)}
                onKeyDown={(e) => { if (e.key === 'Enter') apply(); }}
                placeholder={target === 'func' ? 'int check(const char *key, unsigned n)' : 'struct config'} /></div>
-      {target !== 'func' &&
+      {target !== 'func' && target !== 'var' &&
         <div className="row"><label>Name</label>
           <input type="text" value={v} onChange={(e) => setV(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') apply(); }}
                  placeholder="optional" /></div>}
       <div className="hint">
         {target === 'func'
           ? 'C prototype; a name in it renames the function. Platform types and the project\'s user types can be used.'
-          : target === 'global'
+          : target === 'var'
+            ? 'A temporary of the pseudo C (y on it there): its declared type; a record pointer names the fields used through it (p->len). Rename it with n.'
+            : target === 'global'
             ? 'A record type names the object and its fields in the pseudo C.'
             : 'Offset from the stack pointer on entry, as in local_30 (a typed object\'s line shows it). A record type names its fields.'}
         {' '}Saved in the project; lifts are redone.
@@ -104,7 +119,7 @@ export function SetTypeDialog({ addr }: { addr: bigint }) {
       <div className="actions">
         <button className="btn" onClick={() => setState({ dialog: { kind: 'userTypes' } })}>User types…</button>
         <span style={{ flex: 1 }} />
-        {existing && <button className="btn" onClick={() => apply(true)}>Remove</button>}
+        {(existing || target === 'var') && <button className="btn" onClick={() => apply(true)}>Remove</button>}
         <button className="btn" onClick={close}>Cancel</button>
         <button className="btn primary" onClick={() => apply()}>OK</button>
       </div>

@@ -1,4 +1,5 @@
 import { COPYRIGHT } from './components/Logo';
+import { TypeHover } from './components/TypeHover';
 import { useEffect, useRef } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
 import { api, big, hex, type DebugInfo } from './api';
@@ -253,6 +254,7 @@ export function App() {
         <span className="copyright">{COPYRIGHT}</span>
       </div>
       <Dialogs />
+      <TypeHover />
       <CveDiffPopup />
     </div>
   );

@@ -8,6 +8,7 @@ import { api, big, hex, type Insn, type Segment } from '../api';
 import { followAddress, getState, knownName, navigate, refreshFunctions, segmentOf, setCursorLen, setState, useStore, displayName, shownName } from '../store';
 import { VirtualList, type VirtualListHandle } from './VirtualList';
 import { CveBubble } from './CveBubble';
+import { hoverEnd, hoverName } from './TypeHover';
 
 type Row =
   | { t: 'insn'; insn: Insn; idx: number }
@@ -71,7 +72,8 @@ export function Operands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint)
         const a = big(tok);
         const name = shownName((isTarget ? insn.targetName : insn.refName) ?? getState().names.get(a));
         const shown = name ?? (insn.kind === 'call' ? 'sub_' : 'loc_') + a.toString(16);
-        parts.push(<a key={k++} className="d-link" onClick={(e) => { e.stopPropagation(); onFollow(a); }} title={tok}>{shown}</a>);
+        parts.push(<a key={k++} className="d-link" onClick={(e) => { e.stopPropagation(); onFollow(a); }} title={tok}
+                      onMouseEnter={(e) => hoverName(shown, e.clientX, e.clientY)} onMouseLeave={hoverEnd}>{shown}</a>);
       } else {
         parts.push(<NumberOperand key={k++} tok={tok} />);
       }
